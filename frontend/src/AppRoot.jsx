@@ -68,8 +68,8 @@ const SECTIONS = [
 ];
 
 const ROUTES = [
-  { hash: '#/wizard', label: 'Step-by-step wizard', section: 'generic' },
-  { hash: '#/quick', label: 'Quick Create', section: 'generic' },
+  { hash: '#/wizard', label: 'Step-by-step wizard', section: 'generic', tcpos: true },
+  { hash: '#/quick', label: 'Quick Create', section: 'generic', tcpos: true },
   // `completed: true` puts a green flag in front of this tab's label in TopNav below — a plain,
   // manually-set marker (not derived from anything) for pages considered done for now; add it to any
   // other route's entry the same way if it earns the same status later.
@@ -79,15 +79,15 @@ const ROUTES = [
   // 'Manage Currencies' (#/manage/currencies, CurrenciesManagerPage.jsx) was removed 2026-08-23 — this
   // route grew full feature parity with it (see CurrencyReferenceManagerPage.jsx's own top-of-file
   // HISTORY comment for exactly what was folded in and what was deliberately left out).
-  { hash: '#/manage/currency-reference', label: 'Manage Currencies (tcPOS + Medusa)', section: 'generic', completed: true },
-  { hash: '#/manage/regions', label: 'Manage Regions (tcPOS)', section: 'generic', completed: true },
+  { hash: '#/manage/currency-reference', label: 'Manage Currencies (tcPOS + Medusa)', section: 'generic', completed: true, tcpos: true },
+  { hash: '#/manage/regions', label: 'Manage Regions (tcPOS)', section: 'generic', completed: true, tcpos: true },
   // New 2026-08-28, per explicit request/question ("Add a tab to manage Medusa regions (or are the
   // medusa regions already set somewhere?"). See MedusaRegionsManagerPage.jsx's own header comment for
   // the full answer/scope — short version: Medusa Regions were previously only ever created by the
   // QuickCreate wizard's `/admin/ngcp/countries` route; this tab is the first place to list/edit/
   // delete an existing one directly.
   { hash: '#/manage/medusa-regions', label: 'Manage Regions (Medusa)', section: 'generic', completed: true },
-  { hash: '#/manage/locations', label: 'Manage Locations (tcPOS + Medusa + BookingEngine)', section: 'generic', completed: true },
+  { hash: '#/manage/locations', label: 'Manage Locations (tcPOS + Medusa + BookingEngine)', section: 'generic', completed: true, tcpos: true },
   { hash: '#/manage/engine-resources', label: 'Manage Resource (BookingEngine)', section: 'generic', completed: true },
   { hash: '#/manage/engine-resource-product-links', label: 'Manage Resource ↔ Product (BookingEngine)', section: 'generic', completed: true },
   { hash: '#/manage/engine-schedules', label: 'Manage Resource Schedule (BookingEngine)', section: 'generic', completed: true },
@@ -104,7 +104,7 @@ const ROUTES = [
   // APIs are the same call with a different noun, so this was a retarget, not a rewrite. What was
   // deleted rather than ported: '#/hapio-ticket-booking' (HapioTicketBookingPage.jsx), superseded by
   // the BookingEngine tab below, and the Hapio connection panel and its /api/hapio/proxy route.
-  { hash: '#/bookingengine-ticket-booking', label: 'Ticket Booking (BookingEngine)', section: 'generic' },
+  { hash: '#/bookingengine-ticket-booking', label: 'Ticket Booking (BookingEngine)', section: 'generic', tcpos: true },
   // New 2026-09-25, per explicit request ("Create a new event booking actually booking the room for a
   // certain time. According to the rules of the room"): books a room made in Manage Rooms, or the
   // whole lounge. See pages/BookingEngineEventBookingPage.jsx.
@@ -171,11 +171,11 @@ const ROUTES = [
   // Repositioned right after Manage Shipping, and flagged `completed: true`, 2026-08-24 (per explicit
   // instruction: "add a green flag and move it after manage shipping") — same green-flag/reposition
   // treatment Manage Shipping itself got a few follow-ups earlier.
-  { hash: '#/manage/shops', label: 'Manage Shops (tcPOS)', section: 'generic', completed: true },
+  { hash: '#/manage/shops', label: 'Manage Shops (tcPOS)', section: 'generic', completed: true, tcpos: true },
   // New 2026-08-28, per explicit request ("Please add a tab to manage the tills") — a follow-up to two
   // earlier questions about where a Shop's till template lives (answer: it doesn't — it's per-Till). See
   // TillsManagerPage.jsx's own header comment for scope/field-set details.
-  { hash: '#/manage/tills', label: 'Manage Tills (tcPOS)', section: 'generic', completed: true },
+  { hash: '#/manage/tills', label: 'Manage Tills (tcPOS)', section: 'generic', completed: true, tcpos: true },
   // New 2026-09-09, per explicit request ("reproduce the till template editor in my app"), following two
   // earlier questions this session about where a Till Template's keyboard design lives (Admin > Outlets >
   // Till templates > Configure keyboard, and the TilltplEnhancedKeys/TilltplInfoTexts/TilltplGraphicItems/
@@ -183,27 +183,27 @@ const ROUTES = [
   // TillKeyboardDesigner.jsx's own header comments for full scope and the open assumptions (colour
   // encoding, coordinate system, unconfirmed live writes) that come with a brand-new visual editor like
   // this one.
-  { hash: '#/manage/till-templates', label: 'Manage Till Templates (tcPOS)', section: 'generic' },
+  { hash: '#/manage/till-templates', label: 'Manage Till Templates (tcPOS)', section: 'generic', tcpos: true },
   // New 2026-08-24, per explicit instruction: "create a NEW tab to create a tcPOS article and manage
   // them. it must create a parallel Medusa product." See ArticlesManagerPage.jsx's own header comment
   // for the full design (53-field Articles schema across sub-tabs, tcPOS Pricelevel prices vs. Medusa
   // currency prices as two independent panels, automatic Medusa product creation on tcPOS create).
-  { hash: '#/manage/articles', label: 'Manage Articles (tcPOS + Medusa)', section: 'generic', completed: true },
+  { hash: '#/manage/articles', label: 'Manage Articles (tcPOS + Medusa)', section: 'generic', completed: true, tcpos: true },
   // New 2026-08-25, per explicit instruction: "is the list of the attributes or so editable with
   // KUMO. Please create a tab for the dietary elements edition" — CRUD on the CustomAttrCategories/
   // CustomAttributes entities the Articles page's own "Dietary" tab reads from (see
   // DietaryElementsManagerPage.jsx's own header comment).
-  { hash: '#/manage/dietary-elements', label: 'Manage Dietary Elements (tcPOS)', section: 'generic', completed: true },
-  { hash: '#/manage/vats', label: 'Manage VATs', section: 'generic' },
-  { hash: '#/manage/vat-overrides', label: 'Manage VAT Overrides', section: 'generic' },
-  { hash: '#/manage/pricelevels', label: 'Manage Price levels', section: 'generic' },
-  { hash: '#/manage/visibility-criteria', label: 'Manage Visibility Criteria', section: 'generic' },
-  { hash: '#/manage/shop-owners', label: 'Manage Shop Owners', section: 'generic' },
-  { hash: '#/manage/shop-types', label: 'Manage Shop Types', section: 'generic' },
-  { hash: '#/manage/subsidies', label: 'Manage Subsidies', section: 'generic' },
-  { hash: '#/manage/vouchers', label: 'Manage Vouchers', section: 'generic' },
-  { hash: '#/manage/system-parameters', label: 'tcPOS System Management (Vx)', section: 'it-ngcp-admin' },
-  { hash: '#/hierarchy', label: 'View Hierarchy', section: 'generic' },
+  { hash: '#/manage/dietary-elements', label: 'Manage Dietary Elements (tcPOS)', section: 'generic', completed: true, tcpos: true },
+  { hash: '#/manage/vats', label: 'Manage VATs', section: 'generic', tcpos: true },
+  { hash: '#/manage/vat-overrides', label: 'Manage VAT Overrides', section: 'generic', tcpos: true },
+  { hash: '#/manage/pricelevels', label: 'Manage Price levels', section: 'generic', tcpos: true },
+  { hash: '#/manage/visibility-criteria', label: 'Manage Visibility Criteria', section: 'generic', tcpos: true },
+  { hash: '#/manage/shop-owners', label: 'Manage Shop Owners', section: 'generic', tcpos: true },
+  { hash: '#/manage/shop-types', label: 'Manage Shop Types', section: 'generic', tcpos: true },
+  { hash: '#/manage/subsidies', label: 'Manage Subsidies', section: 'generic', tcpos: true },
+  { hash: '#/manage/vouchers', label: 'Manage Vouchers', section: 'generic', tcpos: true },
+  { hash: '#/manage/system-parameters', label: 'tcPOS System Management (Vx)', section: 'it-ngcp-admin', tcpos: true },
+  { hash: '#/hierarchy', label: 'View Hierarchy', section: 'generic', tcpos: true },
   { hash: '#/manage/medusa-config', label: 'Basic Medusa Configuration (Vx)', section: 'it-ngcp-admin' },
   // New 2026-09-17, per explicit instruction ("Add a new tab just before to manage (edit and create
   // companies)") — "just before" meaning immediately ahead of POS Locations, which is where it belongs:
@@ -234,8 +234,16 @@ const ROUTES = [
   { hash: '#/uc-s-60/colours', label: 'Simulator colours', section: 'uc-s-60' },
 ];
 
+// 2026-11-30 (Yann: "grey out KUMO and WOND connection … grey out all tabs that are talking to KUMO or WOND"):
+// tcPOS (Kumo API) and WOND are out of the NextGen architecture. Routes flagged `tcpos: true` above talk to
+// one of them (directly, or through the Medusa-cart → WOND checkout); they stay listed but greyed out and
+// cannot be opened. Remove the flag from a route to bring it back.
+const TCPOS_DISABLED_REASON = 'Disabled — talks to tcPOS (Kumo API, WOND or the tcPOS database via TcposLabTillApi), which is no longer part of NextGen.';
+const isDisabledRoute = (hash) => !!ROUTES.find((r) => r.hash === hash)?.tcpos;
+const DEFAULT_ROUTE = ROUTES.find((r) => !r.tcpos)?.hash || '#/manage/countries';
+
 function normalizeRoute(hash) {
-  return ROUTES.some((r) => r.hash === hash) ? hash : '#/wizard';
+  return ROUTES.some((r) => r.hash === hash) && !isDisabledRoute(hash) ? hash : DEFAULT_ROUTE;
 }
 
 // Routes whose content needs the full browser width rather than the standard `.wrap` max-width
@@ -265,8 +273,17 @@ function sectionOf(hash) {
 export default function AppRoot() {
   const [route, setRoute] = useState(() => normalizeRoute(window.location.hash));
 
+  // A disabled or unknown route in the address bar is replaced by the one actually shown.
   useEffect(() => {
-    const onHashChange = () => setRoute(normalizeRoute(window.location.hash));
+    if (window.location.hash !== route) window.history.replaceState(null, '', route);
+  }, [route]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = normalizeRoute(window.location.hash);
+      if (next !== window.location.hash) window.history.replaceState(null, '', next);
+      setRoute(next);
+    };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
@@ -436,38 +453,45 @@ export default function AppRoot() {
       <div className="card">
         <div style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 13 }}>
-            tcPOS: <strong style={{ color: kumoSignedIn ? 'var(--ok)' : 'var(--err)' }}>{kumoSignedIn ? '● Connected' : '○ Not connected'}</strong>
+            tcPOS: <strong style={{ color: '#aaa' }} title={TCPOS_DISABLED_REASON}>⊘ Disabled</strong>
           </span>
           <span style={{ fontSize: 13 }}>
             Medusa: <strong style={{ color: medusaSignedIn ? 'var(--ok)' : '#999' }}>{medusaSignedIn ? '● Connected' : '○ Not connected'}</strong>
           </span>
           <span style={{ fontSize: 13 }}>
-            WOND: <strong style={{ color: wondConfigured ? 'var(--ok)' : '#999' }}>{wondConfigured ? '● Configured' : '○ Not configured (optional)'}</strong>
+            WOND: <strong style={{ color: '#aaa' }} title={TCPOS_DISABLED_REASON}>⊘ Disabled</strong>
           </span>
           <span style={{ fontSize: 13 }}>
             BookingEngine: <strong style={{ color: bookingEngineConfigured ? 'var(--ok)' : '#999' }}>{bookingEngineConfigured ? '● Configured' : '○ Not configured (optional)'}</strong>
           </span>
           <span style={{ fontSize: 13 }}>
-            TcposLabTillApi: <strong style={{ color: tcposLabConfigured ? 'var(--ok)' : '#999' }}>{tcposLabConfigured ? '● Configured' : '○ Not configured (optional)'}</strong>
+            TcposLabTillApi: <strong style={{ color: '#aaa' }} title={TCPOS_DISABLED_REASON}>⊘ Disabled</strong>
           </span>
           <span style={{ fontSize: 13 }}>
             Odoo: <strong style={{ color: odooConfigured ? 'var(--ok)' : '#999' }}>{odooConfigured ? '● Configured' : '○ Not configured (optional)'}</strong>
           </span>
         </div>
-        <details className="advanced" open={!kumoSignedIn || !medusaSignedIn}>
-          <summary>Connection settings (Kumo/Medusa auto-connect at startup — only open this if one needs attention; WOND is optional and off by default)</summary>
-          <ConnectionPanel baseUrl={baseUrl} setBaseUrl={setBaseUrl} setAuth={setAuth} addLog={addLog} />
+        <details className="advanced" open={!medusaSignedIn}>
+          <summary>Connection settings (Medusa auto-connects at startup — only open this if one needs attention; Kumo, WOND and TcposLabTillApi are disabled)</summary>
+          <DisabledPanel>
+            <ConnectionPanel baseUrl={baseUrl} setBaseUrl={setBaseUrl} setAuth={setAuth} addLog={addLog} disabled />
+          </DisabledPanel>
           <MedusaConnectionPanel
             baseUrl={medusaBaseUrl} setBaseUrl={setMedusaBaseUrl} setAuth={setMedusaAuth} addLog={addLog}
             publishableKey={medusaPublishableKey} setPublishableKey={setMedusaPublishableKey}
           />
-          <WondConnectionPanel
-            baseUrl={wondBaseUrl} setBaseUrl={setWondBaseUrl} addLog={addLog}
-            operatorUsername={wondOperatorUsername} setOperatorUsername={setWondOperatorUsername}
-            operatorPassword={wondOperatorPassword} setOperatorPassword={setWondOperatorPassword}
-          />
+          <DisabledPanel>
+            <WondConnectionPanel
+              baseUrl={wondBaseUrl} setBaseUrl={setWondBaseUrl} addLog={addLog}
+              operatorUsername={wondOperatorUsername} setOperatorUsername={setWondOperatorUsername}
+              operatorPassword={wondOperatorPassword} setOperatorPassword={setWondOperatorPassword}
+              disabled
+            />
+          </DisabledPanel>
           <BookingEngineConnectionPanel baseUrl={bookingEngineBaseUrl} setBaseUrl={setBookingEngineBaseUrl} token={bookingEngineToken} setToken={setBookingEngineToken} addLog={addLog} />
-          <TcposLabConnectionPanel baseUrl={tcposLabBaseUrl} setBaseUrl={setTcposLabBaseUrl} addLog={addLog} />
+          <DisabledPanel>
+            <TcposLabConnectionPanel baseUrl={tcposLabBaseUrl} setBaseUrl={setTcposLabBaseUrl} addLog={addLog} disabled />
+          </DisabledPanel>
           <OdooConnectionPanel
             baseUrl={odooBaseUrl} setBaseUrl={setOdooBaseUrl}
             apiKey={odooApiKey} setApiKey={setOdooApiKey}
@@ -530,11 +554,12 @@ export default function AppRoot() {
       {route === '#/hierarchy' && <HierarchyPage proxyCall={proxyCall} kumoSignedIn={kumoSignedIn} wondCall={wondCallCtx} />}
 
       <p className="footer-note">
-        Runs entirely against the Kumo and Medusa hosts you point it at, plus its own local NGCP ledger
-        file. This tool sends no data anywhere except those two hosts and its own backend.
+        Runs against the Medusa, BookingEngine and Odoo hosts you point it at, plus its own local NGCP ledger.
+        tcPOS (Kumo, WOND, TcposLabTillApi) is disabled. This tool sends no data anywhere except those hosts and its own backend.
       </p>
 
-      <CartSidebar cartApi={cartApi} medusaStoreConfigured={medusaStoreConfigured} wondConfigured={wondConfigured} proxyCall={proxyCall} kumoSignedIn={kumoSignedIn} />
+      {/* Cart sidebar hidden 2026-11-30: it is only filled by "Ticket Booking (BookingEngine)" (disabled) and checks
+          out through WOND. Put it back together with that tab. */}
     </div>
   );
 }
@@ -557,7 +582,7 @@ function TopNav({ route }) {
       }}
       >
         {SECTIONS.map((s) => {
-          const firstRouteHash = ROUTES.find((r) => r.section === s.id)?.hash || '#/wizard';
+          const firstRouteHash = ROUTES.find((r) => r.section === s.id && !r.tcpos)?.hash || DEFAULT_ROUTE;
           const isActive = s.id === activeSection;
           return (
             <a
@@ -580,7 +605,19 @@ function TopNav({ route }) {
         background: '#fff', borderBottom: '1px solid var(--border)',
       }}
       >
-        {routesInSection.map((r) => (
+        {routesInSection.map((r) => (r.tcpos ? (
+          <span
+            key={r.hash}
+            title={TCPOS_DISABLED_REASON}
+            aria-disabled="true"
+            style={{
+              fontSize: 12.5, fontWeight: 600, padding: '5px 10px', borderRadius: 6,
+              color: '#aaa', background: '#f2f2f2', cursor: 'not-allowed', textDecoration: 'line-through',
+            }}
+          >
+            {r.label}
+          </span>
+        ) : (
           <a
             key={r.hash}
             href={r.hash}
@@ -601,8 +638,21 @@ function TopNav({ route }) {
             )}
             {r.label}
           </a>
-        ))}
+        )))}
       </nav>
     </>
+  );
+}
+
+// Greys out a connection panel and makes every field and button in it inert (a disabled <fieldset> disables all
+// its controls natively). The panel itself also gets `disabled`, which stops its startup auto-connect.
+function DisabledPanel({ children }) {
+  return (
+    <div title={TCPOS_DISABLED_REASON} style={{ opacity: 0.45, filter: 'grayscale(1)', position: 'relative' }}>
+      <div style={{ fontSize: 12, fontWeight: 700, color: '#777', margin: '8px 0 -4px' }}>⊘ {TCPOS_DISABLED_REASON}</div>
+      <fieldset disabled style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+        {children}
+      </fieldset>
+    </div>
   );
 }

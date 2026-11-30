@@ -19,7 +19,7 @@ import { tcposLabCall, ngcpGetConnections, ngcpUpsertConnections } from '../api.
 // ShopOrderAndDeliveryTab.jsx's Default Virtual Till pre-selection both fall back to their
 // prior (Kumo-sourced, now-confirmed-inaccurate) behavior when this is left unconfigured — this
 // app still works without it, just without an accurate answer for this one field.
-export default function TcposLabConnectionPanel({ baseUrl, setBaseUrl, addLog }) {
+export default function TcposLabConnectionPanel({ baseUrl, setBaseUrl, addLog, disabled = false }) {
   const [status, setStatus] = useState({ text: '', cls: '' });
   const autoTestAttempted = useRef(false);
 
@@ -52,7 +52,8 @@ export default function TcposLabConnectionPanel({ baseUrl, setBaseUrl, addLog })
   }
 
   useEffect(() => {
-    if (autoTestAttempted.current) return;
+    // `disabled` (2026-11-30): TcposLabTillApi reads the tcPOS database — out of NextGen, no startup test, no call.
+    if (disabled || autoTestAttempted.current) return;
     autoTestAttempted.current = true;
     (async () => {
       const conns = await ngcpGetConnections().catch(() => null);

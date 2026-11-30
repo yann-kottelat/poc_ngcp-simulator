@@ -5,7 +5,7 @@ function fmtExpiry(ms) {
   return new Date(ms).toLocaleString();
 }
 
-export default function ConnectionPanel({ baseUrl, setBaseUrl, setAuth, addLog }) {
+export default function ConnectionPanel({ baseUrl, setBaseUrl, setAuth, addLog, disabled = false }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [clientId, setClientId] = useState('');
@@ -91,7 +91,8 @@ export default function ConnectionPanel({ baseUrl, setBaseUrl, setAuth, addLog }
   // same way a manual sign-in with a bad host would; once real credentials
   // are stored, this is what makes the app connect on its own at startup.
   useEffect(() => {
-    if (autoConnectAttempted.current) return;
+    // `disabled` (2026-11-30): tcPOS is out of NextGen — no startup sign-in, no Kumo call at all.
+    if (disabled || autoConnectAttempted.current) return;
     autoConnectAttempted.current = true;
     (async () => {
       const conns = await ngcpGetConnections().catch(() => null);

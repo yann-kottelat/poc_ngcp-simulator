@@ -30,6 +30,7 @@ function extractTimestamp(envelope) {
 export default function WondConnectionPanel({
   baseUrl, setBaseUrl, addLog,
   operatorUsername, setOperatorUsername, operatorPassword, setOperatorPassword,
+  disabled = false,
 }) {
   const [status, setStatus] = useState({ text: '', cls: '' });
   const autoTestAttempted = useRef(false);
@@ -129,7 +130,8 @@ export default function WondConnectionPanel({
 
   // --- Auto-test at startup ---------------------------------------------------
   useEffect(() => {
-    if (autoTestAttempted.current) return;
+    // `disabled` (2026-11-30): WOND is out of NextGen — no startup test, no WOND call at all.
+    if (disabled || autoTestAttempted.current) return;
     autoTestAttempted.current = true;
     (async () => {
       const conns = await ngcpGetConnections().catch(() => null);
