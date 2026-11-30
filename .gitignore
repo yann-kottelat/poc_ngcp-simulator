@@ -1,0 +1,21 @@
+# .NET build output
+bin/
+obj/
+.vs/
+*.user
+
+# Node / Vite
+node_modules/
+backend/wwwroot/          # built by `npm run build`, not source
+
+# Local runtime data – contains credentials and secrets, NEVER commit
+backend/ngcp-store.json
+backend/ngcp-store.sqlite3*
+*.log
+.env
+.env.*
+!.env.example
+
+# Snapshots
+*.zip
+*.7z
