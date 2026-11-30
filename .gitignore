@@ -6,7 +6,8 @@ obj/
 
 # Node / Vite
 node_modules/
-backend/wwwroot/          # built by `npm run build`, not source
+# backend/wwwroot is built by `npm run build`, not source
+backend/wwwroot/
 
 # Local runtime data – contains credentials and secrets, NEVER commit
 backend/ngcp-store.json
