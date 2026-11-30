@@ -19,7 +19,7 @@
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 
 public sealed partial class SimulatorFleetService
 {
@@ -53,7 +53,7 @@ public sealed partial class SimulatorFleetService
             g.Lots++;
             groups[name] = g;
         }
-        static string? Top(Dictionary<string, int> d) => d.Count == 0 ? null : d.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key).First().Key;
+        static string? Top(Dictionary<string, int> d) => d.Count == 0 ? null : d.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal).First().Key;
         return groups.Values
             .Select(g => new OdooColour(Top(g.Spell)!, g.Lots, g.Spell, Top(g.Sticker), Top(g.Ral), g.Ral.Keys.ToList()))
             .OrderByDescending(c => c.Lots).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
@@ -63,8 +63,8 @@ public sealed partial class SimulatorFleetService
     {
         await using var c = await OpenAsync();
         var rows = await Query(c, null, @"
-            SELECT col.*, (SELECT COUNT(*) FROM ngcp_resource_simulator s WHERE s.colour_id = col.id) AS simulators,
-                   (SELECT GROUP_CONCAT(a.alias, ' · ') FROM ngcp_simulator_colour_alias a WHERE a.colour_id = col.id) AS aliases
+            SELECT col.*, (SELECT COUNT_BIG(*) FROM ngcp_resource_simulator s WHERE s.colour_id = col.id) AS simulators,
+                   (SELECT STRING_AGG(a.alias, N' · ') WITHIN GROUP (ORDER BY a.alias) FROM ngcp_simulator_colour_alias a WHERE a.colour_id = col.id) AS aliases
             FROM ngcp_simulator_colour col ORDER BY col.active DESC, col.name");
         // Odoo usage, best effort: the table still shows if Odoo is unreachable.
         string? odooError = null;
@@ -97,9 +97,9 @@ public sealed partial class SimulatorFleetService
             using var tx = c.BeginTransaction();
             foreach (var o in odoo)
             {
-                var have = await One(c, tx, @"SELECT id, name, sticker_colour, ral_code FROM ngcp_simulator_colour WHERE name = $n
+                var have = await One(c, tx, @"SELECT TOP 1 * FROM (SELECT id, name, sticker_colour, ral_code FROM ngcp_simulator_colour WHERE name = @n
                                               UNION ALL SELECT col.id, col.name, col.sticker_colour, col.ral_code FROM ngcp_simulator_colour_alias a
-                                              JOIN ngcp_simulator_colour col ON col.id = a.colour_id WHERE a.alias = $n LIMIT 1", ("$n", o.Name));   // NOCASE
+                                              JOIN ngcp_simulator_colour col ON col.id = a.colour_id WHERE a.alias = @n) u", ("@n", o.Name));   // case-insensitive columns
                 if (have is not null)
                 {
                     existing.Add(S(have["name"]));
@@ -108,8 +108,8 @@ public sealed partial class SimulatorFleetService
                     var setRal = curRal is null && o.Ral is not null;
                     if (setSt || setRal)
                     {
-                        await Exec(c, tx, "UPDATE ngcp_simulator_colour SET sticker_colour = COALESCE(sticker_colour, $st), ral_code = COALESCE(ral_code, $ral) WHERE id = $id",
-                            ("$st", o.Sticker), ("$ral", o.Ral), ("$id", S(have["id"])));
+                        await Exec(c, tx, "UPDATE ngcp_simulator_colour SET sticker_colour = COALESCE(sticker_colour, @st), ral_code = COALESCE(ral_code, @ral) WHERE id = @id",
+                            ("@st", o.Sticker), ("@ral", o.Ral), ("@id", S(have["id"])));
                         filled.Add(new JsonObject
                         {
                             ["name"] = S(have["name"]),
@@ -124,8 +124,8 @@ public sealed partial class SimulatorFleetService
                     if (diff.Count > 0) differs.Add($"{S(have["name"])}: {string.Join(", ", diff)}");
                     continue;
                 }
-                await Exec(c, tx, "INSERT INTO ngcp_simulator_colour (id, name, sticker_colour, ral_code, active) VALUES ($id, $n, $st, $ral, 1)",
-                    ("$id", NewId()), ("$n", o.Name), ("$st", o.Sticker), ("$ral", o.Ral));
+                await Exec(c, tx, "INSERT INTO ngcp_simulator_colour (id, name, sticker_colour, ral_code, active) VALUES (@id, @n, @st, @ral, 1)",
+                    ("@id", NewId()), ("@n", o.Name), ("@st", o.Sticker), ("@ral", o.Ral));
                 created.Add(new JsonObject
                 {
                     ["name"] = o.Name,
@@ -157,10 +157,10 @@ public sealed partial class SimulatorFleetService
             var id = NewId();
             try
             {
-                await Exec(c, null, "INSERT INTO ngcp_simulator_colour (id, name, sticker_colour, ral_code, active) VALUES ($id, $n, $st, $ral, 1)",
-                    ("$id", id), ("$n", name), ("$st", Text(b, "sticker_colour", 100, "Sticker colour")), ("$ral", Text(b, "ral_code", 100, "Colour code")));
+                await Exec(c, null, "INSERT INTO ngcp_simulator_colour (id, name, sticker_colour, ral_code, active) VALUES (@id, @n, @st, @ral, 1)",
+                    ("@id", id), ("@n", name), ("@st", Text(b, "sticker_colour", 100, "Sticker colour")), ("@ral", Text(b, "ral_code", 100, "Colour code")));
             }
-            catch (SqliteException e) when (e.Message.Contains("UNIQUE")) { throw new InputException($"Colour \"{name}\" is already in the list."); }
+            catch (SqlException e) when (NgcpDb.IsUniqueViolation(e)) { throw new InputException($"Colour \"{name}\" is already in the list."); }
             return new JsonObject { ["id"] = id };
         }
         finally { _writeLock.Release(); }
@@ -174,7 +174,7 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            var cur = await One(c, null, "SELECT * FROM ngcp_simulator_colour WHERE id = $id", ("$id", id)) ?? throw new InputException("No such colour.");
+            var cur = await One(c, null, "SELECT * FROM ngcp_simulator_colour WHERE id = @id", ("@id", id)) ?? throw new InputException("No such colour.");
             var name = Text(b, "name", 100, "Colour name") ?? S(cur["name"])!;
             var sticker = Has(b, "sticker_colour") ? Text(b, "sticker_colour", 100, "Sticker colour") : S(cur["sticker_colour"]);
             var ral = Has(b, "ral_code") ? Text(b, "ral_code", 100, "Colour code") : S(cur["ral_code"]);
@@ -182,19 +182,19 @@ public sealed partial class SimulatorFleetService
             using var tx = c.BeginTransaction();
             try
             {
-                await Exec(c, tx, "UPDATE ngcp_simulator_colour SET name = $n, sticker_colour = $st, ral_code = $ral, active = $a WHERE id = $id",
-                    ("$n", name), ("$st", sticker), ("$ral", ral), ("$a", active ? 1 : 0), ("$id", id));
+                await Exec(c, tx, "UPDATE ngcp_simulator_colour SET name = @n, sticker_colour = @st, ral_code = @ral, active = @a WHERE id = @id",
+                    ("@n", name), ("@st", sticker), ("@ral", ral), ("@a", active ? 1 : 0), ("@id", id));
                 if (!string.Equals(name, S(cur["name"]), StringComparison.OrdinalIgnoreCase))
                 {
-                    await Exec(c, tx, "DELETE FROM ngcp_simulator_colour_alias WHERE alias = $n", ("$n", name));
-                    await Exec(c, tx, "INSERT OR REPLACE INTO ngcp_simulator_colour_alias (alias, colour_id) VALUES ($a, $id)", ("$a", S(cur["name"])), ("$id", id));
+                    await Exec(c, tx, "DELETE FROM ngcp_simulator_colour_alias WHERE alias = @n", ("@n", name));
+                    await Exec(c, tx, "DELETE FROM ngcp_simulator_colour_alias WHERE alias = @a; INSERT INTO ngcp_simulator_colour_alias (alias, colour_id) VALUES (@a, @id)", ("@a", S(cur["name"])), ("@id", id));
                 }
                 if (!string.Equals(name, S(cur["name"]), StringComparison.Ordinal))
-                    foreach (var r in await Query(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE colour_id = $id", ("$id", id)))
+                    foreach (var r in await Query(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE colour_id = @id", ("@id", id)))
                         if (await EnqueueAsync(c, tx, S(r["resource_id"])!, $"colour renamed to \"{name}\"") is string q) queued.Add(q);
                 tx.Commit();
             }
-            catch (SqliteException e) when (e.Message.Contains("UNIQUE")) { tx.Rollback(); throw new InputException($"Colour \"{name}\" is already in the list — merge into it instead."); }
+            catch (SqlException e) when (NgcpDb.IsUniqueViolation(e)) { NgcpDb.SafeRollback(tx); throw new InputException($"Colour \"{name}\" is already in the list — merge into it instead."); }
         }
         finally { _writeLock.Release(); }
         DeliverLater(queued);
@@ -211,15 +211,15 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            var target = await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = $id", ("$id", targetId)) as string ?? throw new InputException("No such target colour.");
-            if (await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = $id", ("$id", id)) is not string) throw new InputException("No such colour.");
+            var target = await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = @id", ("@id", targetId)) as string ?? throw new InputException("No such target colour.");
+            if (await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = @id", ("@id", id)) is not string) throw new InputException("No such colour.");
             using var tx = c.BeginTransaction();
-            var sims = await Query(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE colour_id = $id", ("$id", id));
-            var oldName = await Scalar(c, tx, "SELECT name FROM ngcp_simulator_colour WHERE id = $id", ("$id", id)) as string;
-            await Exec(c, tx, "UPDATE ngcp_resource_simulator SET colour_id = $t WHERE colour_id = $id", ("$t", targetId), ("$id", id));
-            await Exec(c, tx, "UPDATE ngcp_simulator_colour_alias SET colour_id = $t WHERE colour_id = $id", ("$t", targetId), ("$id", id));
-            await Exec(c, tx, "DELETE FROM ngcp_simulator_colour WHERE id = $id", ("$id", id));
-            await Exec(c, tx, "INSERT OR REPLACE INTO ngcp_simulator_colour_alias (alias, colour_id) VALUES ($a, $t)", ("$a", oldName), ("$t", targetId));
+            var sims = await Query(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE colour_id = @id", ("@id", id));
+            var oldName = await Scalar(c, tx, "SELECT name FROM ngcp_simulator_colour WHERE id = @id", ("@id", id)) as string;
+            await Exec(c, tx, "UPDATE ngcp_resource_simulator SET colour_id = @t WHERE colour_id = @id", ("@t", targetId), ("@id", id));
+            await Exec(c, tx, "UPDATE ngcp_simulator_colour_alias SET colour_id = @t WHERE colour_id = @id", ("@t", targetId), ("@id", id));
+            await Exec(c, tx, "DELETE FROM ngcp_simulator_colour WHERE id = @id", ("@id", id));
+            await Exec(c, tx, "DELETE FROM ngcp_simulator_colour_alias WHERE alias = @a; INSERT INTO ngcp_simulator_colour_alias (alias, colour_id) VALUES (@a, @t)", ("@a", oldName), ("@t", targetId));
             foreach (var r in sims)
                 if (await EnqueueAsync(c, tx, S(r["resource_id"])!, $"colour merged into \"{target}\"") is string q) queued.Add(q);
             tx.Commit();
@@ -235,9 +235,9 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            if (L(await Scalar(c, null, "SELECT COUNT(*) FROM ngcp_resource_simulator WHERE colour_id = $id", ("$id", id))) is > 0)
+            if (L(await Scalar(c, null, "SELECT COUNT_BIG(*) FROM ngcp_resource_simulator WHERE colour_id = @id", ("@id", id))) is > 0)
                 throw new InputException("Simulators use this colour: merge it into another colour, or deactivate it.");
-            if (await Exec(c, null, "DELETE FROM ngcp_simulator_colour WHERE id = $id", ("$id", id)) == 0) throw new InputException("No such colour.");
+            if (await Exec(c, null, "DELETE FROM ngcp_simulator_colour WHERE id = @id", ("@id", id)) == 0) throw new InputException("No such colour.");
         }
         finally { _writeLock.Release(); }
     }

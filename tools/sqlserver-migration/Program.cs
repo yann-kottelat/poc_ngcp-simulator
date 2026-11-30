@@ -4,11 +4,13 @@
 //   dotnet run                       create the database if missing, create the tables, copy, verify
 //   dotnet run -- --replace          same, but wipe and re-copy when the SQL Server database already has data
 //   dotnet run -- --verify           only compare SQLite and SQL Server, change nothing
+//   dotnet run -- --recreate         drop the simulator's tables, create them again from schema.sql, copy, verify
 //
 // Options: --sqlite <file>  --connection "<SQL Server connection string>"  --database <name>
-// Default connection: BOOKING_DB_CONNECTION from ..\..\..\BookingEngine\.env (same server and login as the booking
-// engine), with the database switched to --database (default ngcp_simulator). The booking engine's own database is
-// never written to.
+// Default connection: the simulator's own backend\.env (NGCP_DB_SERVER / NGCP_DB_USER / NGCP_DB_PASSWORD, or
+// NGCP_SQLSERVER_CONNECTION); if it has none, BOOKING_DB_CONNECTION from ..\..\..\BookingEngine\.env (same server
+// and login). The database is --database (default ngcp_simulator). The booking engine's database is never written to.
+// Tables: ..\..\backend\Database\schema.sql — the same file the simulator uses.
 
 using System.Data;
 using System.Globalization;
@@ -22,7 +24,7 @@ const string ToolVersion = "2026-11-30";
 var toolDir = ToolDirectory();
 
 string? sqlitePath = null, connection = null, database = "ngcp_simulator";
-bool replace = false, verifyOnly = false;
+bool replace = false, verifyOnly = false, recreate = false;
 for (var i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -33,6 +35,7 @@ for (var i = 0; i < args.Length; i++)
         case "--database": database = Next(); break;
         case "--replace": replace = true; break;
         case "--verify": verifyOnly = true; break;
+        case "--recreate": recreate = true; replace = true; break;
         case "-h": case "--help": Console.WriteLine(File.ReadAllText(Path.Combine(toolDir, "README.md"))); return 0;
         default: Console.Error.WriteLine($"Unknown option {args[i]} (see --help)"); return 2;
     }
@@ -45,19 +48,34 @@ try
     if (!File.Exists(sqlitePath)) throw new Fail($"SQLite file not found: {sqlitePath}");
 
     connection ??= Environment.GetEnvironmentVariable("NGCP_SQLSERVER_CONNECTION");
+    string? engineDb = null;
+    var simEnv = Path.GetFullPath(Path.Combine(toolDir, "..", "..", "backend", ".env"));
     var envFile = Path.GetFullPath(Path.Combine(toolDir, "..", "..", "..", "BookingEngine", ".env"));
+    if (connection is null && File.Exists(simEnv))
+    {
+        connection = ReadEnv(simEnv, "NGCP_SQLSERVER_CONNECTION");
+        if (connection is null && ReadEnv(simEnv, "NGCP_DB_SERVER") is string srv && ReadEnv(simEnv, "NGCP_DB_USER") is { Length: > 0 } usr
+            && ReadEnv(simEnv, "NGCP_DB_PASSWORD") is { Length: > 0 } pwd)
+            connection = new SqlConnectionStringBuilder
+            {
+                DataSource = srv, UserID = usr, Password = pwd,
+                InitialCatalog = ReadEnv(simEnv, "NGCP_DB_NAME") is { Length: > 0 } dbn ? dbn : database,
+                TrustServerCertificate = !string.Equals(ReadEnv(simEnv, "NGCP_DB_TRUST_SERVER_CERTIFICATE"), "false", StringComparison.OrdinalIgnoreCase),
+            }.ConnectionString;
+        if (connection is not null) Console.WriteLine($"Connection   : from {simEnv}");
+    }
     if (connection is null)
     {
-        if (!File.Exists(envFile)) throw new Fail($"No --connection given and {envFile} not found.");
+        if (!File.Exists(envFile)) throw new Fail($"No --connection given, no login in {simEnv}, and {envFile} not found.");
         connection = ReadEnv(envFile, "BOOKING_DB_CONNECTION") ?? throw new Fail($"BOOKING_DB_CONNECTION missing in {envFile}");
+        engineDb = new SqlConnectionStringBuilder(connection).InitialCatalog;   // the booking engine's own database
         Console.WriteLine($"Connection   : from {envFile} (BOOKING_DB_CONNECTION)");
     }
     if (!Regex.IsMatch(database, "^[A-Za-z0-9_]{1,100}$")) throw new Fail("--database: letters, digits and _ only.");
 
     var baseCs = new SqlConnectionStringBuilder(connection);
-    var engineDb = baseCs.InitialCatalog;
     if (string.Equals(engineDb, database, StringComparison.OrdinalIgnoreCase)
-        || new[] { "master", "model", "msdb", "tempdb" }.Contains(database, StringComparer.OrdinalIgnoreCase))
+        || new[] { "master", "model", "msdb", "tempdb", "HapioEngine" }.Contains(database, StringComparer.OrdinalIgnoreCase))
         throw new Fail($"Refusing to use database \"{database}\" (booking engine or system database).");
     baseCs.ConnectTimeout = Math.Max(baseCs.ConnectTimeout, 15);
     var masterCs = new SqlConnectionStringBuilder(baseCs.ConnectionString) { InitialCatalog = "master" }.ConnectionString;
@@ -92,13 +110,23 @@ try
 
     await using var sql = new SqlConnection(targetCs);
     await sql.OpenAsync();
+    if (recreate && await ScalarAsync(sql, null, "SELECT OBJECT_ID(N'dbo.ngcp_migration_info', N'U')") is not null)
+    {
+        // Drop every table of this database (it is the simulator's own: ngcp_migration_info proves it), foreign keys first.
+        await ExecAsync(sql, null, @"DECLARE @s NVARCHAR(MAX) = N'';
+            SELECT @s += N'ALTER TABLE ' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';' FROM sys.foreign_keys;
+            EXEC sp_executesql @s; SET @s = N'';
+            SELECT @s += N'DROP TABLE ' + QUOTENAME(name) + N';' FROM sys.tables WHERE is_ms_shipped = 0;
+            EXEC sp_executesql @s;");
+        Console.WriteLine($"Dropped the tables of {database} (--recreate).");
+    }
     var hasSchema = await ScalarAsync(sql, null, "SELECT OBJECT_ID(N'dbo.ngcp_migration_info', N'U')") is not null;
     if (!hasSchema)
     {
         if (verifyOnly) throw new Fail($"{database} has no NGCP tables yet: run without --verify first.");
         var userTables = Convert.ToInt32(await ScalarAsync(sql, null, "SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0"));
         if (userTables > 0) throw new Fail($"{database} already contains {userTables} other table(s) — not an NGCP database, nothing changed.");
-        var script = await File.ReadAllTextAsync(Path.Combine(toolDir, "schema.sql"));
+        var script = await File.ReadAllTextAsync(Path.Combine(toolDir, "..", "..", "backend", "Database", "schema.sql"));
         var batches = Regex.Split(script, @"^\s*GO\s*$", RegexOptions.Multiline).Where(b => b.Trim().Length > 0).ToList();
         foreach (var b in batches) await ExecAsync(sql, null, b);
         Console.WriteLine($"Created the tables ({batches.Count} batches of schema.sql).");
@@ -129,9 +157,12 @@ try
             foreach (var t in order)
             {
                 var cols = string.Join(", ", t.Columns.Select(c => $"\"{c}\""));
+                // SQLite's rowid kept insertion order; a SQL Server table with a row_order column gets it explicitly.
+                var keepOrder = target[t.Name].Contains("row_order") && !t.Columns.Contains("row_order");
+                if (keepOrder) cols = "rowid AS row_order, " + cols;
                 using var cmd = sqlite.CreateCommand();
                 cmd.Transaction = snapshot;
-                cmd.CommandText = $"SELECT {cols} FROM \"{t.Name}\"";
+                cmd.CommandText = $"SELECT {cols} FROM \"{t.Name}\" ORDER BY rowid";
                 await using var reader = await cmd.ExecuteReaderAsync();
                 using var bulk = new SqlBulkCopy(sql, SqlBulkCopyOptions.KeepIdentity | SqlBulkCopyOptions.CheckConstraints | SqlBulkCopyOptions.FireTriggers, tx)
                 {
@@ -139,6 +170,7 @@ try
                     BulkCopyTimeout = 0,
                 };
                 foreach (var c in t.Columns) bulk.ColumnMappings.Add(c, c);
+                if (keepOrder) bulk.ColumnMappings.Add("row_order", "row_order");
                 await bulk.WriteToServerAsync(reader);
                 var n = Convert.ToInt64(await ScalarAsync(sql, tx, $"SELECT COUNT_BIG(*) FROM [{t.Name}]"));
                 copied += n;

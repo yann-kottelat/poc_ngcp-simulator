@@ -4,7 +4,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 
 public sealed partial class SimulatorFleetService
 {
@@ -39,7 +39,7 @@ public sealed partial class SimulatorFleetService
         return await SelectableLoungesAsync(c);
     }
 
-    private static async Task<JsonArray> SelectableLoungesAsync(SqliteConnection c)
+    private static async Task<JsonArray> SelectableLoungesAsync(SqlConnection c)
     {
         var lounges = await Query(c, null, $@"
             SELECT l.id, l.name, l.short_name, l.status, pl.external_id AS odoo_partner_id
@@ -88,7 +88,7 @@ public sealed partial class SimulatorFleetService
 
         await using var c = await OpenAsync();
         var inFleet = (await Query(c, null, @"SELECT external_id FROM ngcp_external_link WHERE system = 'odoo' AND role = 'inventory_item'
-                                             AND IFNULL(external_scope,'') = IFNULL($db,'')", ("$db", conn.Db)))
+                                             AND ISNULL(external_scope,'') = ISNULL(@db,'')", ("@db", conn.Db)))
             .Select(r => S(r["external_id"])).ToHashSet();
 
         // The colour list is the NGCP table ngcp_simulator_colour, filled by "Import colours from Odoo" in the Colours
@@ -225,7 +225,7 @@ public sealed partial class SimulatorFleetService
             // Step 5's choices, checked against the lounge's own lists.
             if (input.LoungeId is not null)
             {
-                var lounge = await One(c, null, "SELECT name, short_name, status FROM ngcp_lounge WHERE id = $l", ("$l", input.LoungeId));
+                var lounge = await One(c, null, "SELECT name, short_name, status FROM ngcp_lounge WHERE id = @l", ("@l", input.LoungeId));
                 if (lounge is null) return Fail("That lounge does not exist. Nothing was changed.");
                 if (!SelectableLoungeStatuses.Contains(S(lounge["status"]))) return Fail($"Lounge \"{S(lounge["name"])}\" is {S(lounge["status"])}; only an open or onboarding lounge can be chosen. Nothing was changed.");
                 (loungeName, loungeShort) = (S(lounge["name"]), S(lounge["short_name"]));
@@ -233,21 +233,21 @@ public sealed partial class SimulatorFleetService
             if (input.RoomId is not null)
             {
                 var room = await One(c, null, @"SELECT rm.name, rm.lounge_id, rm.active, f.name AS floor FROM ngcp_lounge_room rm
-                                                JOIN ngcp_lounge_floor f ON f.id = rm.floor_id WHERE rm.id = $r", ("$r", input.RoomId));
+                                                JOIN ngcp_lounge_floor f ON f.id = rm.floor_id WHERE rm.id = @r", ("@r", input.RoomId));
                 if (room is null || S(room["lounge_id"]) != input.LoungeId) return Fail("That room is not one of the rooms defined for the chosen lounge. Nothing was changed.");
                 if (L(room["active"]) != 1) return Fail($"Room \"{S(room["name"])}\" is inactive. Nothing was changed.");
                 (roomName, floorName) = (S(room["name"]), S(room["floor"]));
             }
             if (input.ColourId is not null)
             {
-                colourName = await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = $id AND active = 1", ("$id", input.ColourId)) as string;
+                colourName = await Scalar(c, null, "SELECT name FROM ngcp_simulator_colour WHERE id = @id AND active = 1", ("@id", input.ColourId)) as string;
                 if (colourName is null) return Fail("That colour is not in the colour list (or is deactivated). Nothing was changed.");
             }
             if (input.Number is int n && await Scalar(c, null, @"SELECT r.name FROM ngcp_resource_simulator s JOIN ngcp_resource r ON r.id = s.resource_id
-                                                                 WHERE s.home_lounge_id = $l AND s.number = $n", ("$l", input.LoungeId), ("$n", n)) is string clash)
+                                                                 WHERE s.home_lounge_id = @l AND s.number = @n", ("@l", input.LoungeId), ("@n", n)) is string clash)
                 return Fail($"Number {n:00} is already taken in this lounge ({clash}). Nothing was changed.");
 
-            var type = await One(c, null, "SELECT * FROM ngcp_resource_type WHERE code = $t", ("$t", SimulatorType));
+            var type = await One(c, null, "SELECT * FROM ngcp_resource_type WHERE code = @t", ("@t", SimulatorType));
             var name = InternalReference(input.Number, loungeShort);
             var now = Now();
 
@@ -255,11 +255,11 @@ public sealed partial class SimulatorFleetService
             using var tx = c.BeginTransaction();
             try
             {
-                if (await Scalar(c, tx, @"SELECT entity_id FROM ngcp_external_link WHERE system = 'odoo' AND role = 'inventory_item' AND external_id = $lot
-                                         AND IFNULL(external_scope,'') = IFNULL($db,'')", ("$lot", input.OdooLotId.ToString()), ("$db", conn.Db)) is not null
-                    || await Scalar(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE serial_number = $sn", ("$sn", serial)) is not null)
+                if (await Scalar(c, tx, @"SELECT entity_id FROM ngcp_external_link WHERE system = 'odoo' AND role = 'inventory_item' AND external_id = @lot
+                                         AND ISNULL(external_scope,'') = ISNULL(@db,'')", ("@lot", input.OdooLotId.ToString()), ("@db", conn.Db)) is not null
+                    || await Scalar(c, tx, "SELECT resource_id FROM ngcp_resource_simulator WHERE serial_number = @sn", ("@sn", serial)) is not null)
                 {
-                    tx.Rollback();
+                    NgcpDb.SafeRollback(tx);
                     return Fail($"{serial} is already in the fleet — nothing was changed.");
                 }
                 var colourId = input.ColourId;
@@ -268,18 +268,18 @@ public sealed partial class SimulatorFleetService
                 await Exec(c, tx, @"INSERT INTO ngcp_resource (id, type_code, kind, name, home_lounge_id, max_simultaneous_bookings,
                                         transfer_time_override_seconds, service_state, enabled, metadata, protected_metadata,
                                         created_at, updated_at, created_by, updated_by)
-                                    VALUES ($id, $t, $k, $n, $l, $max, $tr, 'maintenance', 0, '{}', '{}', $now, $now, 'UC-S-60 PoC', 'UC-S-60 PoC')",
-                    ("$id", resourceId), ("$t", SimulatorType), ("$k", S(type!["kind"])), ("$n", name), ("$l", input.LoungeId),
-                    ("$max", L(type["max_simultaneous_bookings"])), ("$tr", L(type["transfer_time_override_seconds"])), ("$now", now));
+                                    VALUES (@id, @t, @k, @n, @l, @max, @tr, 'maintenance', 0, '{}', '{}', @now, @now, 'UC-S-60 PoC', 'UC-S-60 PoC')",
+                    ("@id", resourceId), ("@t", SimulatorType), ("@k", S(type!["kind"])), ("@n", name), ("@l", input.LoungeId),
+                    ("@max", L(type["max_simultaneous_bookings"])), ("@tr", L(type["transfer_time_override_seconds"])), ("@now", now));
                 await Exec(c, tx, @"INSERT INTO ngcp_resource_simulator (resource_id, home_lounge_id, serial_number, room_id, number, colour_id, odoo_sync_state)
-                                    VALUES ($r, $l, $sn, $rm, $n, $col, 'pending')",
-                    ("$r", resourceId), ("$l", input.LoungeId), ("$sn", serial), ("$rm", input.RoomId), ("$n", input.Number), ("$col", colourId));
+                                    VALUES (@r, @l, @sn, @rm, @n, @col, 'pending')",
+                    ("@r", resourceId), ("@l", input.LoungeId), ("@sn", serial), ("@rm", input.RoomId), ("@n", input.Number), ("@col", colourId));
                 await Exec(c, tx, @"INSERT INTO ngcp_external_link (id, entity_type, entity_id, system, role, external_model, external_id, external_scope, external_label, created_at)
-                                    VALUES ($id, 'resource', $r, 'odoo', 'inventory_item', 'stock.lot', $lot, $db, $sn, $now)",
-                    ("$id", NewId()), ("$r", resourceId), ("$lot", input.OdooLotId.ToString()), ("$db", conn.Db), ("$sn", serial), ("$now", now));
+                                    VALUES (@id, 'resource', @r, 'odoo', 'inventory_item', 'stock.lot', @lot, @db, @sn, @now)",
+                    ("@id", NewId()), ("@r", resourceId), ("@lot", input.OdooLotId.ToString()), ("@db", conn.Db), ("@sn", serial), ("@now", now));
                 await Exec(c, tx, @"INSERT INTO ngcp_resource_state_change (id, resource_id, from_state, to_state, reason, changed_at, changed_by)
-                                    VALUES ($id, $r, NULL, 'maintenance', 'Added to the fleet (UC-S-60)', $now, 'UC-S-60 PoC')",
-                    ("$id", NewId()), ("$r", resourceId), ("$now", now));
+                                    VALUES (@id, @r, NULL, 'maintenance', 'Added to the fleet (UC-S-60)', @now, 'UC-S-60 PoC')",
+                    ("@id", NewId()), ("@r", resourceId), ("@now", now));
 
                 // Step 7 — availability: membership of its lounge + its lounge's / floor's / room's groups (or none).
                 await SyncMembershipsAsync(c, tx, resourceId);
@@ -288,16 +288,16 @@ public sealed partial class SimulatorFleetService
                 outboxId = await EnqueueAsync(c, tx, resourceId, "added to the fleet (UC-S-60)");
                 tx.Commit();
             }
-            catch (SqliteException e)
+            catch (SqlException e)
             {
-                try { tx.Rollback(); } catch { }
+                NgcpDb.SafeRollback(tx);
                 result["fleet_added"] = Part(false, "rolled back");
                 result["availability_created"] = Part(false, "rolled back");
                 return Fail($"The simulator could not be added to the fleet and created in availability ({Friendly(e)}). Neither was kept, and Odoo Inventory was not touched.");
             }
 
             var groups = await Query(c, null, @"SELECT g.name FROM ngcp_resource_group_member m JOIN ngcp_resource_group g ON g.id = m.resource_group_id
-                                                WHERE m.resource_id = $r ORDER BY g.scope", ("$r", resourceId));
+                                                WHERE m.resource_id = @r ORDER BY g.scope", ("@r", resourceId));
             result["simulator"] = new JsonObject
             {
                 ["id"] = resourceId,
@@ -341,12 +341,12 @@ public sealed partial class SimulatorFleetService
                l.name AS lounge_name, l.short_name AS lounge_short_name,
                rm.name AS room_name, f.name AS floor_name, col.name AS colour,
                lot.external_id AS odoo_lot_id,
-               (SELECT GROUP_CONCAT(l2.name, ', ') FROM ngcp_resource_lounge rl JOIN ngcp_lounge l2 ON l2.id = rl.lounge_id WHERE rl.resource_id = r.id) AS bookable_in,
-               (SELECT GROUP_CONCAT(g.name, ' · ') FROM ngcp_resource_group_member m JOIN ngcp_resource_group g ON g.id = m.resource_group_id WHERE m.resource_id = r.id) AS groups,
-               (SELECT o.state FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC LIMIT 1) AS outbox_state,
-               (SELECT o.attempts FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC LIMIT 1) AS outbox_attempts,
-               (SELECT o.last_error FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC LIMIT 1) AS outbox_error,
-               (SELECT o.next_attempt_at FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state = 'pending' ORDER BY o.created_at DESC LIMIT 1) AS outbox_next_attempt_at
+               (SELECT STRING_AGG(l2.name, ', ') WITHIN GROUP (ORDER BY l2.name) FROM ngcp_resource_lounge rl JOIN ngcp_lounge l2 ON l2.id = rl.lounge_id WHERE rl.resource_id = r.id) AS bookable_in,
+               (SELECT STRING_AGG(g.name, N' · ') WITHIN GROUP (ORDER BY g.name) FROM ngcp_resource_group_member m JOIN ngcp_resource_group g ON g.id = m.resource_group_id WHERE m.resource_id = r.id) AS groups,
+               (SELECT TOP 1 o.state FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC) AS outbox_state,
+               (SELECT TOP 1 o.attempts FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC) AS outbox_attempts,
+               (SELECT TOP 1 o.last_error FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state IN ('pending','done','failed') ORDER BY o.created_at DESC) AS outbox_error,
+               (SELECT TOP 1 o.next_attempt_at FROM ngcp_integration_outbox o WHERE o.entity_id = r.id AND o.state = 'pending' ORDER BY o.created_at DESC) AS outbox_next_attempt_at
         FROM ngcp_resource r
         JOIN ngcp_resource_simulator s ON s.resource_id = r.id
         LEFT JOIN ngcp_lounge l ON l.id = r.home_lounge_id
@@ -371,9 +371,9 @@ public sealed partial class SimulatorFleetService
         {
             await using var c = await OpenAsync();
             using var tx = c.BeginTransaction();
-            await Exec(c, tx, "DELETE FROM ngcp_integration_outbox WHERE entity_type = 'resource' AND entity_id = $r", ("$r", resourceId));
-            await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'resource' AND entity_id = $r", ("$r", resourceId));
-            var n = await Exec(c, tx, "DELETE FROM ngcp_resource WHERE id = $r", ("$r", resourceId));
+            await Exec(c, tx, "DELETE FROM ngcp_integration_outbox WHERE entity_type = 'resource' AND entity_id = @r", ("@r", resourceId));
+            await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'resource' AND entity_id = @r", ("@r", resourceId));
+            var n = await Exec(c, tx, "DELETE FROM ngcp_resource WHERE id = @r", ("@r", resourceId));
             tx.Commit();
             return n > 0;
         }
@@ -390,24 +390,24 @@ public sealed partial class SimulatorFleetService
         string? lotId;
         await using (var c = await OpenAsync())
         {
-            var resource = await One(c, null, "SELECT * FROM ngcp_resource WHERE id = $r", ("$r", resourceId));
+            var resource = await One(c, null, "SELECT * FROM ngcp_resource WHERE id = @r", ("@r", resourceId));
             if (resource is null) return null;
-            var sim = await One(c, null, "SELECT * FROM ngcp_resource_simulator WHERE resource_id = $r", ("$r", resourceId)) ?? new JsonObject();
+            var sim = await One(c, null, "SELECT * FROM ngcp_resource_simulator WHERE resource_id = @r", ("@r", resourceId)) ?? new JsonObject();
             var lounge = await One(c, null, @"SELECT l.*, pl.external_id AS odoo_partner_id, pl.external_label AS odoo_partner_name FROM ngcp_lounge l
                                               LEFT JOIN ngcp_external_link pl ON pl.entity_type = 'lounge' AND pl.entity_id = l.id AND pl.role = 'product_location'
-                                              WHERE l.id = $l", ("$l", S(resource["home_lounge_id"])));
-            var room = await One(c, null, "SELECT * FROM ngcp_lounge_room WHERE id = $id", ("$id", S(sim["room_id"])));
-            var floor = await One(c, null, "SELECT * FROM ngcp_lounge_floor WHERE id = $id", ("$id", S(room?["floor_id"])));
-            var colour = await One(c, null, "SELECT * FROM ngcp_simulator_colour WHERE id = $id", ("$id", S(sim["colour_id"])));
-            var motion = await One(c, null, "SELECT * FROM ngcp_motion_platform_model WHERE id = $id", ("$id", S(sim["motion_platform_model_id"])));
-            var contentSync = await One(c, null, "SELECT * FROM ngcp_simulator_content_sync WHERE resource_id = $r", ("$r", resourceId));
-            var bookable = await Query(c, null, "SELECT l.name FROM ngcp_resource_lounge rl JOIN ngcp_lounge l ON l.id = rl.lounge_id WHERE rl.resource_id = $r", ("$r", resourceId));
+                                              WHERE l.id = @l", ("@l", S(resource["home_lounge_id"])));
+            var room = await One(c, null, "SELECT * FROM ngcp_lounge_room WHERE id = @id", ("@id", S(sim["room_id"])));
+            var floor = await One(c, null, "SELECT * FROM ngcp_lounge_floor WHERE id = @id", ("@id", S(room?["floor_id"])));
+            var colour = await One(c, null, "SELECT * FROM ngcp_simulator_colour WHERE id = @id", ("@id", S(sim["colour_id"])));
+            var motion = await One(c, null, "SELECT * FROM ngcp_motion_platform_model WHERE id = @id", ("@id", S(sim["motion_platform_model_id"])));
+            var contentSync = await One(c, null, "SELECT * FROM ngcp_simulator_content_sync WHERE resource_id = @r", ("@r", resourceId));
+            var bookable = await Query(c, null, "SELECT l.name FROM ngcp_resource_lounge rl JOIN ngcp_lounge l ON l.id = rl.lounge_id WHERE rl.resource_id = @r", ("@r", resourceId));
             var groups = await Query(c, null, @"SELECT g.name, g.scope FROM ngcp_resource_group_member m JOIN ngcp_resource_group g ON g.id = m.resource_group_id
-                                                WHERE m.resource_id = $r ORDER BY g.scope", ("$r", resourceId));
-            var states = await Query(c, null, "SELECT * FROM ngcp_resource_state_change WHERE resource_id = $r ORDER BY changed_at DESC", ("$r", resourceId));
-            var outbox = await Query(c, null, @"SELECT id, reason, state, attempts, last_error, next_attempt_at, created_at, done_at, target, target_state
-                                                FROM ngcp_integration_outbox WHERE entity_id = $r ORDER BY created_at DESC LIMIT 10", ("$r", resourceId));
-            var links = await Query(c, null, "SELECT system, role, external_model, external_id, external_scope, external_label FROM ngcp_external_link WHERE entity_type = 'resource' AND entity_id = $r", ("$r", resourceId));
+                                                WHERE m.resource_id = @r ORDER BY g.scope", ("@r", resourceId));
+            var states = await Query(c, null, "SELECT * FROM ngcp_resource_state_change WHERE resource_id = @r ORDER BY changed_at DESC", ("@r", resourceId));
+            var outbox = await Query(c, null, @"SELECT TOP 10 id, reason, state, attempts, last_error, next_attempt_at, created_at, done_at, target, target_state
+                                                FROM ngcp_integration_outbox WHERE entity_id = @r ORDER BY created_at DESC", ("@r", resourceId));
+            var links = await Query(c, null, "SELECT system, role, external_model, external_id, external_scope, external_label FROM ngcp_external_link WHERE entity_type = 'resource' AND entity_id = @r", ("@r", resourceId));
             lotId = links.Where(l => S(l["role"]) == RoleInventoryItem).Select(l => S(l["external_id"])).FirstOrDefault();
             ngcp = new JsonObject
             {

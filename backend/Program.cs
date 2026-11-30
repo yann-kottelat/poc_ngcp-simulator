@@ -43,7 +43,14 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Runtime.CompilerServices;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
+
+// 2026-11-30: InvariantGlobalization had to be switched off (Microsoft.Data.SqlClient refuses to run without culture
+// data). Keep the behaviour it gave: numbers, dates and text formatted the same on every PC, whatever its region.
+System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
+System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -1181,504 +1188,37 @@ app.MapPost("/api/odoo/proxy", async (OdooProxyRequest req, IHttpClientFactory h
 var ledgerPath = Path.Combine(GetBackendProjectDirectory(), "ngcp-store.json");
 var ledgerLock = new SemaphoreSlim(1, 1);
 
-// --- NGCP SQLite database (ngcp-store.sqlite3) -------------------------------
-// Backs the four datasets in this app that are genuinely reference/lookup tables rather than
-// free-form NGCP records the admin builds up by hand: CountryReference, CurrencyReference,
-// Languages, and Currency↔Medusa links (see "--- Country reference ---", "--- Languages ---", and
-// "--- Currency↔Medusa links ---" below for what each one is). Everything else in this app —
-// Countries, Lounges, RegionMedusaLinks, Connections, the Archived*Ids bookkeeping lists — stays in
-// ngcp-store.json; only these four moved, per explicit instruction.
+// --- NGCP database (SQL Server since 2026-11-30; was ngcp-store.sqlite3) ----------------------------
+// Database `ngcp_simulator` on the booking engine's SQL Server. Tables: Database/schema.sql (also used by
+// tools/sqlserver-migration, which copied the SQLite data over). Credentials: backend/.env (git-ignored;
+// default in backend/.env.example) — see Database/NgcpDb.cs.
 //
-// Same [CallerFilePath]-based directory resolution as ledgerPath above, for the same
-// launch-method-independence reason (see ledgerPath's own comment).
-//
-// One connection opened per operation rather than one held open for the process's lifetime — this
-// is a low-traffic dev tool, not a service under real concurrent load, so the overhead of opening a
-// SQLite connection per call is negligible next to the simplicity of not having to think about
-// connection lifetime/disposal ordering across dozens of endpoints.
-var sqlitePath = Path.Combine(GetBackendProjectDirectory(), "ngcp-store.sqlite3");
-var sqliteConnectionString = $"Data Source={sqlitePath}";
-// Serializes every SQLite read/write from this process onto one connection at a time — mirrors
-// ledgerLock's "hold the lock across the whole read-modify-write cycle" discipline used throughout
-// this file for ngcp-store.json, so both stores this app owns are made concurrency-safe the same
-// way, rather than one lock-based and the other left to the database engine's own SQLITE_BUSY
-// retry/failure behavior.
-var sqliteLock = new SemaphoreSlim(1, 1);
+// Everything the SQLite file held lives there now: reference data (countries, currencies, languages, tcPOS
+// known countries, State-required countries), the cross-system link tables, the Odoo → Medusa sync state and
+// the UC-S-60 tables. ngcp-store.json keeps what it kept before (connections, wizard records, archive lists).
+var dbConnectionString = NgcpDb.ResolveConnectionString(GetBackendProjectDirectory());
+var dbSchemaPath = Path.Combine(GetBackendProjectDirectory(), "Database", "schema.sql");
+// Same discipline as before with SQLite: one request at a time reads-modifies-writes these tables.
+var dbLock = new SemaphoreSlim(1, 1);
 
-async Task<SqliteConnection> OpenSqliteConnectionAsync()
+Task<SqlConnection> OpenDbConnectionAsync() => NgcpDb.OpenAsync(dbConnectionString);
+
+// Startup: tables (on an empty database) + reference-data seeds. Seeds only ever ADD what is missing (and, for
+// currencies, refresh name/decimals) — never touch an admin's archived/enabled/main choices.
+async Task<string> EnsureDatabaseAsync()
 {
-    var connection = new SqliteConnection(sqliteConnectionString);
-    await connection.OpenAsync();
-    return connection;
+    var serverInfo = await NgcpDb.EnsureSchemaAsync(dbConnectionString, dbSchemaPath);
+    using var connection = await OpenDbConnectionAsync();
+    await SeedCountryReferenceAsync(connection);
+    await SeedCurrencyReferenceAsync(connection);
+    await SeedLanguagesAsync(connection);
+    await SeedTcposKnownCountriesAsync(connection);
+    await SeedRegionStateRequiredCountriesAsync(connection);
+    return serverInfo;
 }
 
-// Idempotent — CREATE TABLE IF NOT EXISTS against the exact schema this app's ngcp-store.sqlite3
-// already uses (column names/types/uniqueness match what's already on disk), so this is safe to run
-// on both a brand-new file and one that already has these tables and real data in them.
-async Task EnsureSqliteSchemaAsync(SqliteConnection connection)
+async Task SeedCountryReferenceAsync(SqlConnection connection)
 {
-    using var cmd = connection.CreateCommand();
-    cmd.CommandText = @"
-        CREATE TABLE IF NOT EXISTS ngcp_country_reference (
-            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-            numeric_code        TEXT    NOT NULL,
-            alpha2              TEXT    NOT NULL,
-            name                TEXT    NOT NULL,
-            archived            INTEGER NOT NULL DEFAULT 0,
-            available_in_medusa INTEGER NOT NULL DEFAULT 0,
-            available_in_tcpos  INTEGER NOT NULL DEFAULT 0,
-            created_at          TEXT    NOT NULL,
-            updated_at          TEXT    NOT NULL,
-            UNIQUE (numeric_code)
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_currency_reference (
-            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-            code                TEXT    NOT NULL,
-            name                TEXT    NOT NULL,
-            decimals            INTEGER NOT NULL,
-            archived            INTEGER NOT NULL DEFAULT 0,
-            available_in_medusa INTEGER NOT NULL DEFAULT 0,
-            available_in_tcpos  INTEGER NOT NULL DEFAULT 0,
-            medusa_code         TEXT    NULL,
-            tcpos_currency_id   INTEGER NULL,
-            medusa_assigned_to_store INTEGER NOT NULL DEFAULT 0,
-            created_at          TEXT    NOT NULL,
-            updated_at          TEXT    NOT NULL,
-            UNIQUE (code)
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_language (
-            id               TEXT    PRIMARY KEY,
-            name             TEXT    NOT NULL,
-            enabled          INTEGER NOT NULL DEFAULT 0,
-            main             INTEGER NOT NULL DEFAULT 0,
-            kumo_language_id INTEGER NULL,
-            created_at       TEXT    NOT NULL,
-            updated_at       TEXT    NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_currency_medusa_link (
-            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-            kumo_currency_id     INTEGER NOT NULL,
-            medusa_currency_code TEXT    NOT NULL,
-            kumo_deleted         INTEGER NOT NULL DEFAULT 0,
-            medusa_removed       INTEGER NOT NULL DEFAULT 0,
-            created_at           TEXT    NOT NULL,
-            updated_at           TEXT    NOT NULL,
-            UNIQUE (kumo_currency_id)
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_tcpos_known_countries (
-            numeric_code TEXT NOT NULL PRIMARY KEY,
-            name         TEXT NOT NULL,
-            created_at   TEXT NOT NULL,
-            updated_at   TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_region_state_required_countries (
-            numeric_code TEXT NOT NULL PRIMARY KEY,
-            name         TEXT NOT NULL,
-            created_at   TEXT NOT NULL,
-            updated_at   TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_location_link (
-            kumo_location_id            INTEGER NOT NULL PRIMARY KEY,
-            medusa_stock_location_id    TEXT,
-            hapio_location_id           TEXT,
-            created_at                  TEXT    NOT NULL,
-            updated_at                  TEXT    NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_medusa_only_stock_location (
-            medusa_stock_location_id    TEXT    NOT NULL PRIMARY KEY,
-            created_at                  TEXT    NOT NULL,
-            updated_at                  TEXT    NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ngcp_article_medusa_link (
-            kumo_article_id      INTEGER NOT NULL PRIMARY KEY,
-            medusa_product_id    TEXT    NOT NULL,
-            medusa_variant_id    TEXT,
-            hapio_service_id     TEXT,
-            created_at           TEXT    NOT NULL,
-            updated_at           TEXT    NOT NULL
-        );";
-    await cmd.ExecuteNonQueryAsync();
-
-    // `hapio_service_id` was added to the CREATE TABLE above after this app's ngcp-store.sqlite3 already
-    // existed with this table (predating the column), so an already-existing file needs it added by
-    // hand — same story as every other EnsureColumnAsync call in this method. Added 2026-08-25 per
-    // explicit instruction ("match the ride products to an hapio service") plus a clarifying question
-    // Yann answered the same way: fold the Article↔Hapio-Service pairing into this SAME row rather than
-    // a new dedicated table, since both columns describe facets of the one real-world Article (its
-    // Medusa product and — for ride/experience Articles only — its Hapio Service), matching the
-    // §-1-consolidation precedent below (ngcp_location_link holds both a Location's Medusa AND Hapio
-    // ids in one row for the same reason). Nullable — most Articles (drinks, merch, ...) never get one;
-    // only ride-type Articles are matched to a Service, by hand, from ArticlesManagerPage.jsx's own
-    // "Hapio Service" tab (there's no field anywhere in the Article schema that flags "this is a ride",
-    // so this is opt-in per Article, not automatic). Unlike medusa_product_id, this column can only ever
-    // be set on a row that already exists (medusa_product_id is NOT NULL, so the row itself always
-    // implies a Medusa product already got created first) — see the "--- Article↔Hapio Service pairing
-    // ---" endpoints below for how that's enforced.
-    await EnsureColumnAsync(connection, "ngcp_article_medusa_link", "hapio_service_id", "TEXT");
-
-    // `odoo_product_tmpl_id` (2026-09-15). Odoo's id joins hapio_service_id on this SAME row, per
-    // explicit instruction: "I want to host the link between the different systems in NGCP. The linkage
-    // to Odoo must live in the same page as it leaves for Medusa Hapio and tcPOS." This row IS the NGCP
-    // hub record for one real-world product — the tcPOS Article it is, the Medusa product it is sold as,
-    // the Hapio Service it is bookable as, and now the Odoo product.template it is stocked as. A short-
-    // lived separate ngcp_odoo_product_link table was built first and is deliberately dropped below;
-    // one hub record on one page is the architecture.
-    //
-    // Holds the product.template id (an integer in Odoo), matching the level the Products (Odoo) tab
-    // lists. Nullable — most Articles never get one.
-    await EnsureColumnAsync(connection, "ngcp_article_medusa_link", "odoo_product_tmpl_id", "INTEGER");
-    // Added 2026-09-17 per "in manage location, I would like to match the Odoo POS to the other
-    // locations". Follows the standing hub-row rule exactly: a nullable column on the EXISTING
-    // ngcp_location_link row, not a table of its own and not an editor on the Odoo tab. That row now
-    // carries a tcPOS Location's Medusa, BookingEngine and Odoo counterparts side by side.
-    await EnsureColumnAsync(connection, "ngcp_location_link", "odoo_pos_config_id", "INTEGER");
-
-    // The short-lived standalone table, removed the same day it was added. Dropping it is safe: it only
-    // ever existed between two deliveries on 2026-09-15 and its contents are superseded by the column
-    // above. (No data migration from it: it was keyed by Odoo id with a nullable Article, which cannot
-    // be projected onto an Article-keyed row without inventing Articles that may not exist.)
-    using (var dropOdooLink = connection.CreateCommand())
-    {
-        dropOdooLink.CommandText = "DROP TABLE IF EXISTS ngcp_odoo_product_link";
-        await dropOdooLink.ExecuteNonQueryAsync();
-    }
-
-    // --- Relax medusa_product_id to NULLable -------------------------------------------------------
-    // Required by the same instruction. If this row is the NGCP hub for a product across FOUR systems,
-    // then Medusa cannot be a precondition for the row existing — an Article stocked in Odoo and rung up
-    // on a till, but never published to the web shop, must still be able to carry its Odoo id. The
-    // original table declared `medusa_product_id TEXT NOT NULL` (it predates the row being a hub at all:
-    // it started life as a pure Article↔Medusa pairing), and SQLite cannot drop a NOT NULL in place —
-    // the only way is a full table rebuild.
-    //
-    // Guarded by PRAGMA table_info so it runs exactly once, on a store that still has the old shape, and
-    // is a no-op on every subsequent start. Wrapped in a transaction so a failure mid-rebuild rolls back
-    // rather than leaving the table half-migrated. Every column and row is carried across unchanged.
-    var medusaProductIdIsNotNull = false;
-    using (var pragma = connection.CreateCommand())
-    {
-        pragma.CommandText = "PRAGMA table_info(ngcp_article_medusa_link)";
-        using var pragmaReader = await pragma.ExecuteReaderAsync();
-        while (await pragmaReader.ReadAsync())
-        {
-            if (pragmaReader.GetString(1) == "medusa_product_id" && pragmaReader.GetInt32(3) == 1)
-                medusaProductIdIsNotNull = true;
-        }
-    }
-    if (medusaProductIdIsNotNull)
-    {
-        using var tx = connection.BeginTransaction();
-        using (var rebuild = connection.CreateCommand())
-        {
-            rebuild.Transaction = tx;
-            rebuild.CommandText = @"
-                CREATE TABLE ngcp_article_medusa_link__new (
-                    kumo_article_id      INTEGER NOT NULL PRIMARY KEY,
-                    medusa_product_id    TEXT,
-                    medusa_variant_id    TEXT,
-                    hapio_service_id     TEXT,
-                    odoo_product_tmpl_id INTEGER,
-                    created_at           TEXT    NOT NULL,
-                    updated_at           TEXT    NOT NULL
-                );
-                INSERT INTO ngcp_article_medusa_link__new
-                    (kumo_article_id, medusa_product_id, medusa_variant_id, hapio_service_id, odoo_product_tmpl_id, created_at, updated_at)
-                SELECT kumo_article_id, medusa_product_id, medusa_variant_id, hapio_service_id, odoo_product_tmpl_id, created_at, updated_at
-                FROM ngcp_article_medusa_link;
-                DROP TABLE ngcp_article_medusa_link;
-                ALTER TABLE ngcp_article_medusa_link__new RENAME TO ngcp_article_medusa_link;";
-            await rebuild.ExecuteNonQueryAsync();
-        }
-        tx.Commit();
-    }
-
-    // `kumo_deleted`/`medusa_removed` were added to the CREATE TABLE above after this app's
-    // ngcp-store.sqlite3 already existed with this table (predating both columns) — CREATE TABLE IF
-    // NOT EXISTS is a no-op against an existing table, so an already-existing file needs these two
-    // added by hand. Both back CurrenciesManagerPage.jsx's two-phase Currency delete (see
-    // "--- Currency↔Medusa links ---" below for the full story): a currency mid-delete can have the
-    // tcPOS side done but not yet the Medusa side, or vice versa, and that partial state has to
-    // survive on the link record rather than only living in one request's local variables.
-    await EnsureColumnAsync(connection, "ngcp_currency_medusa_link", "kumo_deleted", "INTEGER NOT NULL DEFAULT 0");
-    await EnsureColumnAsync(connection, "ngcp_currency_medusa_link", "medusa_removed", "INTEGER NOT NULL DEFAULT 0");
-
-    // Same story as the two columns above, just for ngcp_country_reference: added to the CREATE TABLE
-    // above after this app's ngcp-store.sqlite3 already existed with that table (249 rows, predating
-    // both columns), so an already-existing file needs them added by hand. Plain admin-set flags —
-    // "Available in Medusa"/"Available in tcPOS" checkboxes on the Manage Countries page — toggled
-    // directly via POST /api/ngcp/country-reference/available-in-medusa|available-in-tcpos (see
-    // "--- Country reference ---" below). Independent of `archived` ("Sync with tcPOS" above) and of
-    // each other; this app never calls Medusa or Kumo on its own initiative to set these, an admin
-    // sets them by hand. (An earlier design here tracked which Medusa Region a country resolved to
-    // automatically — replaced by these two plain flags per explicit instruction.)
-    await EnsureColumnAsync(connection, "ngcp_country_reference", "available_in_medusa", "INTEGER NOT NULL DEFAULT 0");
-    await EnsureColumnAsync(connection, "ngcp_country_reference", "available_in_tcpos", "INTEGER NOT NULL DEFAULT 0");
-
-    // Same story again, this time for ngcp_currency_reference: added to the CREATE TABLE above after
-    // this app's ngcp-store.sqlite3 already existed with that table (~180 ISO 4217 rows, predating all
-    // four columns), so an already-existing file needs them added by hand. Mirrors
-    // ngcp_country_reference's available_in_medusa/available_in_tcpos exactly (same "sync with the
-    // live system, or set by hand" story via the new CurrencyReferenceManagerPage.jsx), plus two
-    // columns country reference doesn't need: medusa_code (Medusa's own currency code — always just
-    // this row's `code` lowercased in practice, but kept explicitly per the instruction to "keep the
-    // internal ID... in Medusa" rather than re-deriving it every time) and tcpos_currency_id (the
-    // Kumo-assigned internal Currency `Id` — genuinely necessary, since tcPOS's own key for a Currency
-    // is that numeric Id, not its Code). Set together with their matching available_in_* flag by
-    // POST /api/ngcp/currency-reference/available-in-medusa|available-in-tcpos (see "--- Currency
-    // reference ---" below) — never touched by this app on its own initiative otherwise.
-    await EnsureColumnAsync(connection, "ngcp_currency_reference", "available_in_medusa", "INTEGER NOT NULL DEFAULT 0");
-    await EnsureColumnAsync(connection, "ngcp_currency_reference", "available_in_tcpos", "INTEGER NOT NULL DEFAULT 0");
-    await EnsureColumnAsync(connection, "ngcp_currency_reference", "medusa_code", "TEXT NULL");
-    await EnsureColumnAsync(connection, "ngcp_currency_reference", "tcpos_currency_id", "INTEGER NULL");
-
-    // Added 2026-08-21, per explicit instruction: "Available in Medusa" is really two independent
-    // stages, not one. `available_in_medusa` (above) means "exists as a currency in Medusa's Currency
-    // Module catalog at all" — per admin/ngcp/currencies/route.ts's own header comment, Medusa's
-    // currency catalog is permanent once a code is created there (upsert-only, no delete endpoint at
-    // all), so this flag is expected to only ever go true and stay true for a given code in normal use.
-    // `medusa_assigned_to_store` is the second, genuinely reversible stage: whether that currency code
-    // is CURRENTLY in the Store's `supported_currencies` (i.e. actually usable for checkout right now).
-    // Deleting a currency from this app (CurrencyReferenceManagerPage.jsx's new delete action) only
-    // ever clears this second flag — it removes the code from the Store, never from Medusa's catalog —
-    // so `available_in_medusa` for that code stays true even after a "delete". Set via its own
-    // POST /api/ngcp/currency-reference/medusa-store-assignment (see "--- Currency reference ---"
-    // below), independent of available_in_medusa/medusa_code, which a "Sync with Medusa" pass or the
-    // "Create missing currency" flow can set without touching this flag at all.
-    await EnsureColumnAsync(connection, "ngcp_currency_reference", "medusa_assigned_to_store", "INTEGER NOT NULL DEFAULT 0");
-
-    // ngcp_tcpos_known_countries: migrated 2026-08-21 from a hardcoded frontend array
-    // (constants.js's TCPOS_KNOWN_COUNTRY_CODES) into its own table, seeded from
-    // TcposKnownCountriesSeedData.All (see that class's own comment for the full "this is manual, and
-    // an open question for tcPOS/Zucchetti support" story — repeated in brief here since this is where
-    // the schema itself lives: THIS TABLE IS CURRENTLY POPULATED BY HAND, not from any live tcPOS/Kumo
-    // API — there is no known endpoint that returns "the countries tcPOS knows about", so if that ever
-    // changes, or if there's a supported way to add a new country to tcPOS itself, this table and its
-    // seed data need to be revisited). No `archived`/admin-editable columns yet — this migration only
-    // moves the data server-side; a management UI for it is future work if ever needed.
-
-    // `medusa_stock_location_name` was removed from the old ngcp_location_medusa_link table the same
-    // day it was added, per explicit instruction ("in the SQLite table, the Medusa name is not
-    // necessary" — LocationsManagerPage.jsx reads a linked Stock Location's name live from Medusa now,
-    // never from here). That table itself no longer exists (see MigrateLocationLinkTablesAsync below,
-    // which consolidates it and ngcp_location_hapio_link into one ngcp_location_link table), so there
-    // is no longer a leftover column to drop by hand here — the migration drops the whole old table,
-    // name column included, once its data has been copied forward.
-    await MigrateLocationLinkTablesAsync(connection);
-
-    // ngcp_medusa_only_stock_location (CREATE TABLE above): added 2026-08-24, per explicit
-    // instruction to "enable the fact that I can have orphan Stock location in Medusa that doesn't
-    // have a pendant location in tcPOS ... mark them clearly in SQLite ... they will never have a
-    // tcPOS pendant." A tiny standalone ledger — just the flagged Medusa Stock Location id — entirely
-    // separate from ngcp_location_link above (which PAIRS a tcPOS Location with its Medusa/Hapio
-    // counterparts; a Medusa-only Stock Location has no tcPOS counterpart to pair with, ever, by
-    // design, so it has no place in that table at all). A row's mere presence here means
-    // LocationsManagerPage's sync panel must treat that Stock Location as intentionally
-    // tcPOS-pendant-less rather than as unresolved cross-system drift — see that page's own comment
-    // on where this flag gets set (at creation time) and read (the orphan-list rendering).
-}
-
-// Adds `column` to `table` if it isn't already there — the ALTER-TABLE equivalent of the
-// CREATE-TABLE-IF-NOT-EXISTS statements above, for a column added to this file's schema after some
-// copies of ngcp-store.sqlite3 already existed without it. `table`/`column`/`columnDefinitionSql` are
-// always this file's own hardcoded literals, never user input, so building the ALTER TABLE/PRAGMA
-// text by interpolation (rather than a parameter, which SQL identifiers can't be anyway) is safe.
-async Task EnsureColumnAsync(SqliteConnection connection, string table, string column, string columnDefinitionSql)
-{
-    using (var pragma = connection.CreateCommand())
-    {
-        pragma.CommandText = $"PRAGMA table_info({table})";
-        using var reader = await pragma.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-        {
-            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
-                return; // already has it
-        }
-    }
-    using var alter = connection.CreateCommand();
-    alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {columnDefinitionSql}";
-    await alter.ExecuteNonQueryAsync();
-}
-
-// The inverse of EnsureColumnAsync above — physically drops `column` from `table` if it's still
-// there, for a column removed from this file's schema after some copies of ngcp-store.sqlite3 already
-// existed with it (as opposed to EnsureColumnAsync's "if the code stops touching it, just leave the
-// leftover column alone" default — used here only because a column got explicitly ordered dropped,
-// not merely deprecated). Same safety note as EnsureColumnAsync: `table`/`column` are always this
-// file's own hardcoded literals, never user input.
-async Task DropColumnIfExistsAsync(SqliteConnection connection, string table, string column)
-{
-    using (var pragma = connection.CreateCommand())
-    {
-        pragma.CommandText = $"PRAGMA table_info({table})";
-        using var reader = await pragma.ExecuteReaderAsync();
-        var found = false;
-        while (await reader.ReadAsync())
-        {
-            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase)) { found = true; break; }
-        }
-        if (!found) return; // already gone
-    }
-    using var alter = connection.CreateCommand();
-    alter.CommandText = $"ALTER TABLE {table} DROP COLUMN {column}";
-    await alter.ExecuteNonQueryAsync();
-}
-
-// One-time consolidation (2026-08-25): ngcp_location_medusa_link and ngcp_location_hapio_link used to
-// be two separate tables, each pairing a tcPOS Location with its counterpart in one other system
-// (Medusa Stock Location / Hapio Location respectively) — a deliberate "one table per cross-system
-// pairing" design at the time (see this file's git history / the addendum docs), chosen so that e.g.
-// Hapio not being configured yet never blocked or complicated the already-working Medusa link.
-// Per explicit instruction ("use only one SQLite table for the hapio-tcpos-medusa linkage"), both are
-// consolidated here into the single ngcp_location_link table declared in EnsureSqliteSchemaAsync above
-// (medusa_stock_location_id and hapio_location_id as two independently-nullable columns on the same
-// row, keyed by kumo_location_id) — one cross-reference record per Location instead of two.
-//
-// Per explicit instruction ("Upgrade the tables before dropping the data and unnecessary columns"),
-// this UPGRADES first: every existing row from either old table is copied into the new table before
-// anything is dropped. A Location can have been linked in Medusa only, Hapio only, both, or neither, so
-// the copy is a manual FULL OUTER JOIN emulation (SQLite added native FULL OUTER JOIN in 3.39, but this
-// avoids depending on that) — a LEFT JOIN of Medusa rows against Hapio (covering "Medusa-only" and
-// "both" rows) UNION ALLed with the Hapio rows that have no Medusa counterpart at all ("Hapio-only"
-// rows). Only once that copy has run do the two old tables actually get dropped, columns and all.
-//
-// Idempotent and safe to call unconditionally on every startup: TableExistsAsync guards the whole
-// thing, so after the FIRST run on a given ngcp-store.sqlite3 (old tables copied and dropped), every
-// later run finds neither old table and returns immediately — the copy step never runs twice, and a
-// brand-new install (which never had the old tables at all) skips it entirely too.
-async Task MigrateLocationLinkTablesAsync(SqliteConnection connection)
-{
-    async Task<bool> TableExistsAsync(string table)
-    {
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name";
-        cmd.Parameters.AddWithValue("@name", table);
-        return await cmd.ExecuteScalarAsync() != null;
-    }
-
-    var hasMedusaTable = await TableExistsAsync("ngcp_location_medusa_link");
-    var hasHapioTable = await TableExistsAsync("ngcp_location_hapio_link");
-    if (!hasMedusaTable && !hasHapioTable) return; // already migrated, or a brand-new database
-
-    using (var copy = connection.CreateCommand())
-    {
-        if (hasMedusaTable && hasHapioTable)
-        {
-            // INSERT OR IGNORE: harmless safety net against re-running this mid-migration (e.g. a crash
-            // between the copy and the DROP TABLE calls below) — not expected in normal operation, since
-            // TableExistsAsync above already gates the whole function to "only once".
-            copy.CommandText = @"
-                INSERT OR IGNORE INTO ngcp_location_link (kumo_location_id, medusa_stock_location_id, hapio_location_id, created_at, updated_at)
-                SELECT m.kumo_location_id, m.medusa_stock_location_id, h.hapio_location_id,
-                       CASE WHEN h.created_at IS NOT NULL AND h.created_at < m.created_at THEN h.created_at ELSE m.created_at END,
-                       CASE WHEN h.updated_at IS NOT NULL AND h.updated_at > m.updated_at THEN h.updated_at ELSE m.updated_at END
-                FROM ngcp_location_medusa_link m
-                LEFT JOIN ngcp_location_hapio_link h ON h.kumo_location_id = m.kumo_location_id
-                UNION ALL
-                SELECT h.kumo_location_id, NULL, h.hapio_location_id, h.created_at, h.updated_at
-                FROM ngcp_location_hapio_link h
-                WHERE NOT EXISTS (SELECT 1 FROM ngcp_location_medusa_link m2 WHERE m2.kumo_location_id = h.kumo_location_id);";
-        }
-        else if (hasMedusaTable)
-        {
-            copy.CommandText = @"
-                INSERT OR IGNORE INTO ngcp_location_link (kumo_location_id, medusa_stock_location_id, hapio_location_id, created_at, updated_at)
-                SELECT kumo_location_id, medusa_stock_location_id, NULL, created_at, updated_at FROM ngcp_location_medusa_link;";
-        }
-        else
-        {
-            copy.CommandText = @"
-                INSERT OR IGNORE INTO ngcp_location_link (kumo_location_id, medusa_stock_location_id, hapio_location_id, created_at, updated_at)
-                SELECT kumo_location_id, NULL, hapio_location_id, created_at, updated_at FROM ngcp_location_hapio_link;";
-        }
-        await copy.ExecuteNonQueryAsync();
-    }
-
-    // Only drop the old tables now that their data has actually been copied forward above — never drop
-    // first, per explicit instruction ("Upgrade the tables before dropping the data").
-    using (var dropMedusa = connection.CreateCommand()) { dropMedusa.CommandText = "DROP TABLE IF EXISTS ngcp_location_medusa_link"; await dropMedusa.ExecuteNonQueryAsync(); }
-    using (var dropHapio = connection.CreateCommand()) { dropHapio.CommandText = "DROP TABLE IF EXISTS ngcp_location_hapio_link"; await dropHapio.ExecuteNonQueryAsync(); }
-}
-
-// One-time, at startup only (called once below, before app.Run — never per-request): for each of the
-// four SQLite tables, either (a) leave it alone if it already has rows — this is what makes an
-// already-populated ngcp-store.sqlite3 (e.g. one that predates this file actually managing it)
-// authoritative over whatever ngcp-store.json still has lying around for the same data, rather than
-// silently overwriting real data with a possibly-stale JSON copy — (b) import whatever
-// ngcp-store.json still has for it, once, if the SQLite table is empty but the legacy JSON key has
-// rows (upgrading an install that predates this file without losing anything real), or (c) reseed
-// fresh from CountryReferenceSeedData.All/CurrencyReferenceSeedData.All/LanguageSeedData.All if
-// neither has anything (a genuinely brand-new install). Country/Currency reference are then
-// reconciled against their seed data (add anything missing; for Currency also refresh Name/Decimals
-// on rows that already exist) exactly as the old JSON-based EnsureCountryReferenceSeeded/
-// EnsureCurrencyReferenceSeeded used to do, just against SQLite now — and Languages gets the same
-// KumoLanguageId backfill LanguageSeedData.ReconcileKumoLanguageIds used to do. Finally, the legacy
-// JSON keys (both the current "Currency_tcPOS-Medusa_Links" and the pre-rename "CurrencyMedusaLinks"
-// — see the now-removed key-rename migration this replaces) are stripped from ngcp-store.json so it
-// stops carrying dead, now-unused copies of this data around forever.
-async Task EnsureSqliteReferenceDataAsync()
-{
-    using var connection = await OpenSqliteConnectionAsync();
-    await EnsureSqliteSchemaAsync(connection);
-
-    // Legacy JSON, read raw (not via NgcpStore — these four properties no longer exist on that
-    // class) — same "operate on the raw JsonObject before typed deserialization" approach the old
-    // CurrencyMedusaLinks key-rename migration used.
-    JsonObject? legacyRoot = null;
-    if (File.Exists(ledgerPath))
-    {
-        var text = await File.ReadAllTextAsync(ledgerPath);
-        if (!string.IsNullOrWhiteSpace(text))
-        {
-            try { legacyRoot = JsonNode.Parse(text)!.AsObject(); }
-            catch (JsonException) { /* corrupt/partial file — nothing to migrate from; seed fresh below */ }
-        }
-    }
-
-    await ImportOrSeedCountryReferenceAsync(connection, legacyRoot);
-    await ImportOrSeedCurrencyReferenceAsync(connection, legacyRoot);
-    await ImportOrSeedLanguagesAsync(connection, legacyRoot);
-    await ImportCurrencyMedusaLinksAsync(connection, legacyRoot);
-    await ImportOrSeedTcposKnownCountriesAsync(connection);
-    await ImportOrSeedRegionStateRequiredCountriesAsync(connection);
-
-    if (legacyRoot is not null)
-    {
-        var strippedAny = false;
-        foreach (var key in new[] { "CountryReference", "CurrencyReference", "Languages", "Currency_tcPOS-Medusa_Links", "CurrencyMedusaLinks" })
-        {
-            if (legacyRoot.Remove(key)) strippedAny = true;
-        }
-        if (strippedAny)
-            await File.WriteAllTextAsync(ledgerPath, legacyRoot.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-    }
-}
-
-async Task ImportOrSeedCountryReferenceAsync(SqliteConnection connection, JsonObject? legacyRoot)
-{
-    using var countCmd = connection.CreateCommand();
-    countCmd.CommandText = "SELECT COUNT(*) FROM ngcp_country_reference";
-    var existingCount = (long)(await countCmd.ExecuteScalarAsync())!;
-
-    if (existingCount == 0 && legacyRoot?["CountryReference"] is JsonArray legacyRows && legacyRows.Count > 0)
-    {
-        var now = DateTime.UtcNow.ToString("O");
-        foreach (var node in legacyRows)
-        {
-            if (node is not JsonObject row) continue;
-            using var insert = connection.CreateCommand();
-            insert.CommandText = "INSERT OR IGNORE INTO ngcp_country_reference (numeric_code, alpha2, name, archived, created_at, updated_at) VALUES (@numericCode, @alpha2, @name, @archived, @now, @now)";
-            insert.Parameters.AddWithValue("@numericCode", row["NumericCode"]?.ToString() ?? "");
-            insert.Parameters.AddWithValue("@alpha2", row["Alpha2"]?.ToString() ?? "");
-            insert.Parameters.AddWithValue("@name", row["Name"]?.ToString() ?? "");
-            insert.Parameters.AddWithValue("@archived", row["Archived"] is JsonValue av && av.TryGetValue<bool>(out var archivedBool) && archivedBool ? 1 : 0);
-            insert.Parameters.AddWithValue("@now", now);
-            await insert.ExecuteNonQueryAsync();
-        }
-    }
-
-    // Add anything CountryReferenceSeedData.All has that the table doesn't yet — never touches
-    // `archived` on a row that already exists (an admin's own choice) — same as the old
-    // EnsureCountryReferenceSeeded, now against SQLite.
     var seedNow = DateTime.UtcNow.ToString("O");
     foreach (var (numericCode, alpha2, name) in CountryReferenceSeedData.All)
     {
@@ -1695,14 +1235,9 @@ async Task ImportOrSeedCountryReferenceAsync(SqliteConnection connection, JsonOb
     }
 }
 
-// No legacy JSON to import from here — unlike ngcp_country_reference/ngcp_currency_reference/
-// ngcp_language above, this table never existed in ngcp-store.json at all; it replaces a
-// frontend-only hardcoded array (constants.js's TCPOS_KNOWN_COUNTRY_CODES), migrated straight into
-// SQLite. Same "add whatever the seed has that the table doesn't yet, never touch an existing row"
-// shape as ImportOrSeedCountryReferenceAsync above, so a future hand-edit to this table (there's no
-// admin UI for it yet — see TcposKnownCountriesSeedData's own comment for the open question to
-// tcPOS/Zucchetti support that this table is standing in for until answered) survives a restart.
-async Task ImportOrSeedTcposKnownCountriesAsync(SqliteConnection connection)
+// Replaces a frontend-only hardcoded array (constants.js's TCPOS_KNOWN_COUNTRY_CODES); add what the seed has
+// that the table doesn't yet, never touch an existing row.
+async Task SeedTcposKnownCountriesAsync(SqlConnection connection)
 {
     var now = DateTime.UtcNow.ToString("O");
     foreach (var (numericCode, name) in TcposKnownCountriesSeedData.All)
@@ -1719,22 +1254,9 @@ async Task ImportOrSeedTcposKnownCountriesAsync(SqliteConnection connection)
     }
 }
 
-// ngcp_region_state_required_countries: which countries actually use the Region `State` field,
-// straight from the source instead of a guess. Added 2026-08-23 after digging up the real
-// TCPOS.net_UserManual_V8.2.1.pdf and pdftotext-extracting it (page 1221, "The Admin module" >
-// Regions > Regional parameters override > "State" field definition): "This field is activated
-// automatically when, for fiscal reasons (different tax, etc), the program must consider not only
-// the country, but also the State, or the region where the till generating the transactions is
-// located... At the moment, the Countries that have also a differentiation at State/Region level
-// are:" — followed by an explicit, closed list (see RegionStateRequiredCountriesSeedData.All for
-// the exact four). This is a DIFFERENT set from GST_COUNTRY_CODES (US/Canada/Singapore, constants.js)
-// — that one gates a different feature (RegionTaxes / "Region tax", the automatic till-side tax
-// add-on, manual p.1235-1238) — the two lists overlap (US, Canada) but are not the same thing:
-// France and Brazil need State but are not GST-management countries; Singapore is GST-management
-// but the manual's State list does not include it (city-state, no sub-national divisions). Same
-// "add what's missing, never touch/remove an existing row, no admin UI yet" shape as
-// ImportOrSeedTcposKnownCountriesAsync above.
-async Task ImportOrSeedRegionStateRequiredCountriesAsync(SqliteConnection connection)
+// Which countries use the Region `State` field (TCPOS.net_UserManual_V8.2.1.pdf p.1221 — France, USA, Canada,
+// Brazil; see RegionStateRequiredCountriesSeedData). Same "add what's missing" shape as above.
+async Task SeedRegionStateRequiredCountriesAsync(SqlConnection connection)
 {
     var now = DateTime.UtcNow.ToString("O");
     foreach (var (numericCode, name) in RegionStateRequiredCountriesSeedData.All)
@@ -1751,51 +1273,23 @@ async Task ImportOrSeedRegionStateRequiredCountriesAsync(SqliteConnection connec
     }
 }
 
-// See the call site's comment above for why this is a bit more than "add what's missing": Name/
-// Decimals on an EXISTING row are refreshed to match the current seed too, so a startup always
-// leaves ngcp_currency_reference matching CurrencyReferenceSeedData.All exactly for every code the
-// seed still has (added, or corrected in place) — same as the old EnsureCurrencyReferenceSeeded.
-// Never touches `archived`, and never removes a code the seed dropped (see that old function's own
-// comment for why a proper dedicated management page is future work, not something to half-build
-// here). The table's own UNIQUE(code) constraint makes the old hand-rolled de-dup-by-Code loop
-// unnecessary going forward — it can't accumulate a duplicate the way a JSON array could.
-async Task ImportOrSeedCurrencyReferenceAsync(SqliteConnection connection, JsonObject? legacyRoot)
+// Adds missing codes and refreshes Name/Decimals of existing ones to match CurrencyReferenceSeedData.All; never
+// touches `archived`, never removes a code the seed dropped.
+async Task SeedCurrencyReferenceAsync(SqlConnection connection)
 {
-    using var countCmd = connection.CreateCommand();
-    countCmd.CommandText = "SELECT COUNT(*) FROM ngcp_currency_reference";
-    var existingCount = (long)(await countCmd.ExecuteScalarAsync())!;
-
-    if (existingCount == 0 && legacyRoot?["CurrencyReference"] is JsonArray legacyRows && legacyRows.Count > 0)
-    {
-        var now = DateTime.UtcNow.ToString("O");
-        var seenCodes = new HashSet<string>();
-        foreach (var node in legacyRows)
-        {
-            if (node is not JsonObject row) continue;
-            var code = row["Code"]?.ToString() ?? "";
-            if (string.IsNullOrEmpty(code) || !seenCodes.Add(code)) continue; // same de-dup-by-Code the old EnsureCurrencyReferenceSeeded did, for a legacy file with a stray duplicate
-            using var insert = connection.CreateCommand();
-            insert.CommandText = "INSERT OR IGNORE INTO ngcp_currency_reference (code, name, decimals, archived, created_at, updated_at) VALUES (@code, @name, @decimals, @archived, @now, @now)";
-            insert.Parameters.AddWithValue("@code", code);
-            insert.Parameters.AddWithValue("@name", row["Name"]?.ToString() ?? "");
-            insert.Parameters.AddWithValue("@decimals", row["Decimals"] is JsonValue dv && dv.TryGetValue<int>(out var decimalsInt) ? decimalsInt : 0);
-            insert.Parameters.AddWithValue("@archived", row["Archived"] is JsonValue av && av.TryGetValue<bool>(out var archivedBool) && archivedBool ? 1 : 0);
-            insert.Parameters.AddWithValue("@now", now);
-            await insert.ExecuteNonQueryAsync();
-        }
-    }
-
     var seedNow = DateTime.UtcNow.ToString("O");
     foreach (var (code, name, decimals) in CurrencyReferenceSeedData.All)
     {
         using var upsert = connection.CreateCommand();
         upsert.CommandText = @"
-            INSERT INTO ngcp_currency_reference (code, name, decimals, archived, created_at, updated_at)
-            VALUES (@code, @name, @decimals, 0, @now, @now)
-            ON CONFLICT(code) DO UPDATE SET
-                name = excluded.name,
-                decimals = excluded.decimals,
-                updated_at = CASE WHEN name <> excluded.name OR decimals <> excluded.decimals THEN excluded.updated_at ELSE updated_at END";
+            UPDATE ngcp_currency_reference SET
+                updated_at = CASE WHEN name <> @name OR decimals <> @decimals THEN @now ELSE updated_at END,
+                name = @name,
+                decimals = @decimals
+            WHERE code = @code;
+            IF @@ROWCOUNT = 0
+                INSERT INTO ngcp_currency_reference (code, name, decimals, archived, created_at, updated_at)
+                VALUES (@code, @name, @decimals, 0, @now, @now);";
         upsert.Parameters.AddWithValue("@code", code);
         upsert.Parameters.AddWithValue("@name", name);
         upsert.Parameters.AddWithValue("@decimals", decimals);
@@ -1804,61 +1298,18 @@ async Task ImportOrSeedCurrencyReferenceAsync(SqliteConnection connection, JsonO
     }
 }
 
-// Unlike Country/Currency reference above (a fixed external standard that only ever gains missing
-// entries back), Languages is fully user-owned data — once seeded, the admin's own Enabled/Main
-// edits must stick forever. So this only ever: seeds fresh on a genuinely empty table with no legacy
-// JSON to import from, imports whatever legacy JSON already had (once, preserving those Enabled/Main
-// choices) if there is any, or — for a table that already has rows, from either path, on this run or
-// a previous one — leaves Enabled/Main alone and only backfills KumoLanguageId by name (adding a row
-// for any of the 29 confirmed languages missing entirely), same as the old
-// LanguageSeedData.ReconcileKumoLanguageIds.
-async Task ImportOrSeedLanguagesAsync(SqliteConnection connection, JsonObject? legacyRoot)
+// Languages are user-owned once seeded: an empty table is seeded fresh; otherwise Enabled/Main are left alone and
+// only KumoLanguageId is backfilled by name (adding a row for any of the 29 confirmed languages still missing).
+async Task SeedLanguagesAsync(SqlConnection connection)
 {
-    using var countCmd = connection.CreateCommand();
-    countCmd.CommandText = "SELECT COUNT(*) FROM ngcp_language";
-    var existingCount = (long)(await countCmd.ExecuteScalarAsync())!;
-
-    if (existingCount == 0)
+    using (var countCmd = connection.CreateCommand())
     {
-        var legacyRows = legacyRoot?["Languages"] as JsonArray;
-        if (legacyRows is { Count: > 0 })
+        countCmd.CommandText = "SELECT COUNT_BIG(*) FROM ngcp_language";
+        if ((long)(await countCmd.ExecuteScalarAsync())! == 0)
         {
-            foreach (var node in legacyRows)
-            {
-                if (node is not JsonObject row) continue;
-                var id = row["id"]?.ToString();
-                if (string.IsNullOrEmpty(id)) continue;
-                var now = DateTime.UtcNow.ToString("O");
-                using var insert = connection.CreateCommand();
-                insert.CommandText = "INSERT OR IGNORE INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at) VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @createdAt, @updatedAt)";
-                insert.Parameters.AddWithValue("@id", id);
-                insert.Parameters.AddWithValue("@name", row["name"]?.ToString() ?? "");
-                insert.Parameters.AddWithValue("@enabled", row["enabled"] is JsonValue ev && ev.TryGetValue<bool>(out var enabledBool) && enabledBool ? 1 : 0);
-                insert.Parameters.AddWithValue("@main", row["main"] is JsonValue mv && mv.TryGetValue<bool>(out var mainBool) && mainBool ? 1 : 0);
-                object kumoLanguageIdParam = row["kumoLanguageId"] is JsonValue kv && kv.TryGetValue<int>(out var kumoId) ? kumoId : DBNull.Value;
-                insert.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageIdParam);
-                insert.Parameters.AddWithValue("@createdAt", row["created_at"]?.ToString() ?? now);
-                insert.Parameters.AddWithValue("@updatedAt", row["updated_at"]?.ToString() ?? now);
-                await insert.ExecuteNonQueryAsync();
-            }
-        }
-        else
-        {
-            // Genuinely brand new — seed fresh, exactly as the old "store.Languages.Count == 0" branch did.
             foreach (var (name, enabled, main, kumoLanguageId) in LanguageSeedData.All)
-            {
-                var now = DateTime.UtcNow.ToString("O");
-                using var insert = connection.CreateCommand();
-                insert.CommandText = "INSERT INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at) VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @now, @now)";
-                insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N"));
-                insert.Parameters.AddWithValue("@name", name);
-                insert.Parameters.AddWithValue("@enabled", enabled ? 1 : 0);
-                insert.Parameters.AddWithValue("@main", main ? 1 : 0);
-                insert.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageId);
-                insert.Parameters.AddWithValue("@now", now);
-                await insert.ExecuteNonQueryAsync();
-            }
-            return; // every row just came straight from LanguageSeedData.All — KumoLanguageId is already set on all of them, nothing left to reconcile
+                await InsertLanguageAsync(name, enabled, main, kumoLanguageId);
+            return;
         }
     }
 
@@ -1868,80 +1319,38 @@ async Task ImportOrSeedLanguagesAsync(SqliteConnection connection, JsonObject? l
         var found = false;
         using (var findCmd = connection.CreateCommand())
         {
-            findCmd.CommandText = "SELECT kumo_language_id FROM ngcp_language WHERE name = @name COLLATE NOCASE LIMIT 1";
+            findCmd.CommandText = "SELECT TOP 1 kumo_language_id FROM ngcp_language WHERE name = @name COLLATE Latin1_General_100_CI_AS";
             findCmd.Parameters.AddWithValue("@name", name);
             using var reader = await findCmd.ExecuteReaderAsync();
             if (await reader.ReadAsync())
             {
                 found = true;
-                currentId = reader.IsDBNull(0) ? (int?)null : reader.GetInt32(0);
+                currentId = reader.IsDBNull(0) ? (int?)null : reader.GetInt32Any(0);
             }
         }
 
-        if (found)
+        if (!found) await InsertLanguageAsync(name, enabled, main, kumoLanguageId);
+        else if (currentId != kumoLanguageId)
         {
-            if (currentId != kumoLanguageId)
-            {
-                using var update = connection.CreateCommand();
-                update.CommandText = "UPDATE ngcp_language SET kumo_language_id = @kumoLanguageId, updated_at = @now WHERE name = @name COLLATE NOCASE";
-                update.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageId);
-                update.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
-                update.Parameters.AddWithValue("@name", name);
-                await update.ExecuteNonQueryAsync();
-            }
-        }
-        else
-        {
-            // A confirmed language this table doesn't have a row for at all yet — Enabled/Main from
-            // the seed table only matter here, for the 4 already-confirmed-enabled ones that row
-            // already exists above, so in practice this only ever adds a false/false row.
-            var now = DateTime.UtcNow.ToString("O");
-            using var insert = connection.CreateCommand();
-            insert.CommandText = "INSERT INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at) VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @now, @now)";
-            insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N"));
-            insert.Parameters.AddWithValue("@name", name);
-            insert.Parameters.AddWithValue("@enabled", enabled ? 1 : 0);
-            insert.Parameters.AddWithValue("@main", main ? 1 : 0);
-            insert.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageId);
-            insert.Parameters.AddWithValue("@now", now);
-            await insert.ExecuteNonQueryAsync();
+            using var update = connection.CreateCommand();
+            update.CommandText = "UPDATE ngcp_language SET kumo_language_id = @kumoLanguageId, updated_at = @now WHERE name = @name COLLATE Latin1_General_100_CI_AS";
+            update.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageId);
+            update.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+            update.Parameters.AddWithValue("@name", name);
+            await update.ExecuteNonQueryAsync();
         }
     }
-}
 
-// No ongoing "seed" concept here (unlike the three above) — every row in this table is 100%
-// admin-created via the Currency manager's Medusa-link UI, nothing baked in to reconcile against.
-// So this only ever does the one-time legacy-JSON import, if the table is empty and there's
-// something to import; a table that already has rows (this run's ngcp-store.sqlite3, or a previous
-// import) is left alone, and a genuinely brand-new table with nothing to import from just starts
-// empty, exactly as it does today.
-async Task ImportCurrencyMedusaLinksAsync(SqliteConnection connection, JsonObject? legacyRoot)
-{
-    using var countCmd = connection.CreateCommand();
-    countCmd.CommandText = "SELECT COUNT(*) FROM ngcp_currency_medusa_link";
-    var existingCount = (long)(await countCmd.ExecuteScalarAsync())!;
-    if (existingCount > 0) return;
-
-    // Prefer the current on-disk key; fall back to the pre-rename key for a legacy file that never
-    // got a chance to go through the old key-rename migration this replaces.
-    var legacyRows = (legacyRoot?["Currency_tcPOS-Medusa_Links"] ?? legacyRoot?["CurrencyMedusaLinks"]) as JsonArray;
-    if (legacyRows is null || legacyRows.Count == 0) return;
-
-    foreach (var node in legacyRows)
+    async Task InsertLanguageAsync(string name, bool enabled, bool main, int kumoLanguageId)
     {
-        if (node is not JsonObject row) continue;
-        if (row["kumo_currency_id"] is not JsonValue idVal || !idVal.TryGetValue<int>(out var kumoCurrencyId)) continue;
-        var medusaCode = row["medusa_currency_code"]?.ToString();
-        if (string.IsNullOrEmpty(medusaCode)) continue;
-        var now = DateTime.UtcNow.ToString("O");
         using var insert = connection.CreateCommand();
-        insert.CommandText = "INSERT OR IGNORE INTO ngcp_currency_medusa_link (kumo_currency_id, medusa_currency_code, kumo_deleted, medusa_removed, created_at, updated_at) VALUES (@kumoCurrencyId, @medusaCode, @kumoDeleted, @medusaRemoved, @createdAt, @updatedAt)";
-        insert.Parameters.AddWithValue("@kumoCurrencyId", kumoCurrencyId);
-        insert.Parameters.AddWithValue("@medusaCode", medusaCode);
-        insert.Parameters.AddWithValue("@kumoDeleted", row["kumo_deleted"] is JsonValue kdv && kdv.TryGetValue<bool>(out var kd) && kd ? 1 : 0);
-        insert.Parameters.AddWithValue("@medusaRemoved", row["medusa_removed"] is JsonValue mrv && mrv.TryGetValue<bool>(out var mr) && mr ? 1 : 0);
-        insert.Parameters.AddWithValue("@createdAt", row["created_at"]?.ToString() ?? now);
-        insert.Parameters.AddWithValue("@updatedAt", row["updated_at"]?.ToString() ?? now);
+        insert.CommandText = "INSERT INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at) VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @now, @now)";
+        insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N"));
+        insert.Parameters.AddWithValue("@name", name);
+        insert.Parameters.AddWithValue("@enabled", enabled ? 1 : 0);
+        insert.Parameters.AddWithValue("@main", main ? 1 : 0);
+        insert.Parameters.AddWithValue("@kumoLanguageId", kumoLanguageId);
+        insert.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
         await insert.ExecuteNonQueryAsync();
     }
 }
@@ -2340,10 +1749,10 @@ app.MapPost("/api/ngcp/archived", async (JsonElement body) =>
 
 app.MapGet("/api/ngcp/country-reference", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT numeric_code, alpha2, name, archived, available_in_medusa, available_in_tcpos FROM ngcp_country_reference ORDER BY id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -2362,7 +1771,7 @@ app.MapGet("/api/ngcp/country-reference", async () =>
         }
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Same idea as country-reference above, but for the ISO 4217 currency list, also from
@@ -2382,10 +1791,10 @@ app.MapGet("/api/ngcp/currency-reference", async () =>
     // file) deserves the same visible logging.
     try
     {
-        await sqliteLock.WaitAsync();
+        await dbLock.WaitAsync();
         try
         {
-            using var connection = await OpenSqliteConnectionAsync();
+            using var connection = await OpenDbConnectionAsync();
             using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT code, name, decimals, archived, available_in_medusa, available_in_tcpos, medusa_code, tcpos_currency_id, medusa_assigned_to_store FROM ngcp_currency_reference ORDER BY id";
             using var reader = await cmd.ExecuteReaderAsync();
@@ -2396,18 +1805,18 @@ app.MapGet("/api/ngcp/currency-reference", async () =>
                 {
                     Code = reader.GetString(0),
                     Name = reader.GetString(1),
-                    Decimals = reader.GetInt32(2),
+                    Decimals = reader.GetInt32Any(2),
                     Archived = reader.GetInt64(3) != 0,
                     AvailableInMedusa = reader.GetInt64(4) != 0,
                     AvailableInTcpos = reader.GetInt64(5) != 0,
                     MedusaCode = reader.IsDBNull(6) ? null : reader.GetString(6),
-                    TcposCurrencyId = reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                    TcposCurrencyId = reader.IsDBNull(7) ? null : reader.GetInt32Any(7),
                     MedusaAssignedToStore = reader.GetInt64(8) != 0,
                 });
             }
             return Results.Ok(list);
         }
-        finally { sqliteLock.Release(); }
+        finally { dbLock.Release(); }
     }
     catch (Exception ex)
     {
@@ -2437,10 +1846,10 @@ app.MapPost("/api/ngcp/currency-reference/available-in-medusa", async (JsonEleme
         ? mcEl.GetString()
         : null;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = "SELECT name, decimals, archived, available_in_tcpos, medusa_code, tcpos_currency_id, medusa_assigned_to_store FROM ngcp_currency_reference WHERE code = @code";
         selectCmd.Parameters.AddWithValue("@code", code);
@@ -2450,11 +1859,11 @@ app.MapPost("/api/ngcp/currency-reference/available-in-medusa", async (JsonEleme
             if (!await reader.ReadAsync())
                 return Results.BadRequest(new { error = $"Unknown currency code \"{code}\"." });
             name = reader.GetString(0);
-            decimals = reader.GetInt32(1);
+            decimals = reader.GetInt32Any(1);
             archived = reader.GetInt64(2) != 0;
             availableInTcpos = reader.GetInt64(3) != 0;
             existingMedusaCode = reader.IsDBNull(4) ? null : reader.GetString(4);
-            tcposCurrencyId = reader.IsDBNull(5) ? null : reader.GetInt32(5);
+            tcposCurrencyId = reader.IsDBNull(5) ? null : reader.GetInt32Any(5);
             medusaAssignedToStore = reader.GetInt64(6) != 0;
         }
 
@@ -2483,7 +1892,7 @@ app.MapPost("/api/ngcp/currency-reference/available-in-medusa", async (JsonEleme
             MedusaAssignedToStore = medusaAssignedToStore,
         });
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 app.MapPost("/api/ngcp/currency-reference/available-in-tcpos", async (JsonElement body) =>
@@ -2496,10 +1905,10 @@ app.MapPost("/api/ngcp/currency-reference/available-in-tcpos", async (JsonElemen
         ? idEl.GetInt32()
         : null;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = "SELECT name, decimals, archived, available_in_medusa, medusa_code, tcpos_currency_id, medusa_assigned_to_store FROM ngcp_currency_reference WHERE code = @code";
         selectCmd.Parameters.AddWithValue("@code", code);
@@ -2509,11 +1918,11 @@ app.MapPost("/api/ngcp/currency-reference/available-in-tcpos", async (JsonElemen
             if (!await reader.ReadAsync())
                 return Results.BadRequest(new { error = $"Unknown currency code \"{code}\"." });
             name = reader.GetString(0);
-            decimals = reader.GetInt32(1);
+            decimals = reader.GetInt32Any(1);
             archived = reader.GetInt64(2) != 0;
             availableInMedusa = reader.GetInt64(3) != 0;
             medusaCode = reader.IsDBNull(4) ? null : reader.GetString(4);
-            existingTcposCurrencyId = reader.IsDBNull(5) ? null : reader.GetInt32(5);
+            existingTcposCurrencyId = reader.IsDBNull(5) ? null : reader.GetInt32Any(5);
             medusaAssignedToStore = reader.GetInt64(6) != 0;
         }
 
@@ -2540,7 +1949,7 @@ app.MapPost("/api/ngcp/currency-reference/available-in-tcpos", async (JsonElemen
             MedusaAssignedToStore = medusaAssignedToStore,
         });
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // NOTE: this used to be a second Medusa "stage" endpoint, `POST /api/ngcp/currency-reference/medusa-
@@ -2572,10 +1981,10 @@ app.MapPost("/api/ngcp/country-reference/archive", async (JsonElement body) =>
     var numericCode = codeEl.GetString() ?? "";
     var archived = body.TryGetProperty("archived", out var archivedEl) && archivedEl.GetBoolean();
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = "SELECT alpha2, name, available_in_medusa, available_in_tcpos FROM ngcp_country_reference WHERE numeric_code = @numericCode";
         selectCmd.Parameters.AddWithValue("@numericCode", numericCode);
@@ -2608,7 +2017,7 @@ app.MapPost("/api/ngcp/country-reference/archive", async (JsonElement body) =>
             AvailableInTcpos = availableInTcpos,
         });
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Plain admin-set flags — "Available in Medusa"/"Available in tcPOS" checkboxes on the Manage
@@ -2625,10 +2034,10 @@ async Task<IResult> SetCountryReferenceFlagAsync(JsonElement body, string column
     var numericCode = codeEl.GetString() ?? "";
     var flagValue = body.TryGetProperty(jsonFlagProp, out var flagEl) && flagEl.ValueKind == JsonValueKind.True;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = "SELECT alpha2, name, archived, available_in_medusa, available_in_tcpos FROM ngcp_country_reference WHERE numeric_code = @numericCode";
         selectCmd.Parameters.AddWithValue("@numericCode", numericCode);
@@ -2664,7 +2073,7 @@ async Task<IResult> SetCountryReferenceFlagAsync(JsonElement body, string column
             AvailableInTcpos = availableInTcpos,
         });
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 }
 
 app.MapPost("/api/ngcp/country-reference/available-in-medusa", (JsonElement body) =>
@@ -2683,10 +2092,10 @@ app.MapPost("/api/ngcp/country-reference/available-in-tcpos", (JsonElement body)
 // this migration only moves the data server-side; a management UI is future work if ever needed.
 app.MapGet("/api/ngcp/tcpos-known-countries", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT numeric_code, name FROM ngcp_tcpos_known_countries ORDER BY name";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -2701,7 +2110,7 @@ app.MapGet("/api/ngcp/tcpos-known-countries", async () =>
         }
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Region State-required countries (added 2026-08-23, sourced from the real
@@ -2717,10 +2126,10 @@ app.MapGet("/api/ngcp/tcpos-known-countries", async () =>
 // no admin UI for this table yet.
 app.MapGet("/api/ngcp/region-state-required-countries", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT numeric_code, name FROM ngcp_region_state_required_countries ORDER BY name";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -2735,7 +2144,7 @@ app.MapGet("/api/ngcp/region-state-required-countries", async () =>
         }
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Languages (Admin > System > System parameters > "Other parameters" tab's
@@ -2769,13 +2178,13 @@ app.MapGet("/api/ngcp/region-state-required-countries", async () =>
 // endpoint hands back keeps the exact same JSON key casing the frontend already expects
 // (id/name/enabled/main/kumoLanguageId/created_at/updated_at), since TranslationsPopup.jsx and
 // SystemParametersPage.jsx's Languages grid both read those keys directly.
-static JsonObject LanguageRowToJson(SqliteDataReader reader) => new()
+static JsonObject LanguageRowToJson(SqlDataReader reader) => new()
 {
     ["id"] = reader.GetString(0),
     ["name"] = reader.GetString(1),
     ["enabled"] = reader.GetInt64(2) != 0,
     ["main"] = reader.GetInt64(3) != 0,
-    ["kumoLanguageId"] = reader.IsDBNull(4) ? null : reader.GetInt32(4),
+    ["kumoLanguageId"] = reader.IsDBNull(4) ? null : reader.GetInt32Any(4),
     ["created_at"] = reader.GetString(5),
     ["updated_at"] = reader.GetString(6),
 };
@@ -2783,18 +2192,18 @@ const string LanguageSelectColumns = "id, name, enabled, main, kumo_language_id,
 
 app.MapGet("/api/ngcp/languages", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = $"SELECT {LanguageSelectColumns} FROM ngcp_language ORDER BY rowid";
+        cmd.CommandText = $"SELECT {LanguageSelectColumns} FROM ngcp_language ORDER BY row_order";
         using var reader = await cmd.ExecuteReaderAsync();
         var list = new List<JsonObject>();
         while (await reader.ReadAsync()) list.Add(LanguageRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 app.MapPost("/api/ngcp/languages", async (JsonElement body) =>
@@ -2808,20 +2217,20 @@ app.MapPost("/api/ngcp/languages", async (JsonElement body) =>
     var main = body.TryGetProperty("main", out var mainEl) && mainEl.GetBoolean();
     int? kumoLanguageId = body.TryGetProperty("kumoLanguageId", out var kumoEl) && kumoEl.ValueKind == JsonValueKind.Number ? kumoEl.GetInt32() : null;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
         var savedId = string.IsNullOrEmpty(id) ? Guid.NewGuid().ToString("N") : id!;
 
         using var upsert = connection.CreateCommand();
         upsert.CommandText = @"
-            INSERT INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at)
-            VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @now, @now)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, enabled = excluded.enabled, main = excluded.main,
-                kumo_language_id = excluded.kumo_language_id, updated_at = excluded.updated_at";
+            UPDATE ngcp_language SET name = @name, enabled = @enabled, main = @main, kumo_language_id = @kumoLanguageId, updated_at = @now
+            WHERE id = @id;
+            IF @@ROWCOUNT = 0
+                INSERT INTO ngcp_language (id, name, enabled, main, kumo_language_id, created_at, updated_at)
+                VALUES (@id, @name, @enabled, @main, @kumoLanguageId, @now, @now);";
         upsert.Parameters.AddWithValue("@id", savedId);
         upsert.Parameters.AddWithValue("@name", name);
         upsert.Parameters.AddWithValue("@enabled", enabled ? 1 : 0);
@@ -2845,17 +2254,17 @@ app.MapPost("/api/ngcp/languages", async (JsonElement body) =>
         await reader.ReadAsync();
         return Results.Ok(LanguageRowToJson(reader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 app.MapDelete("/api/ngcp/languages/{id}", async (string id) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
-        selectCmd.CommandText = $"SELECT {LanguageSelectColumns} FROM ngcp_language WHERE id = @id COLLATE NOCASE";
+        selectCmd.CommandText = $"SELECT {LanguageSelectColumns} FROM ngcp_language WHERE id = @id COLLATE Latin1_General_100_CI_AS";
         selectCmd.Parameters.AddWithValue("@id", id);
         JsonObject removed;
         using (var reader = await selectCmd.ExecuteReaderAsync())
@@ -2866,13 +2275,13 @@ app.MapDelete("/api/ngcp/languages/{id}", async (string id) =>
         }
 
         using var delete = connection.CreateCommand();
-        delete.CommandText = "DELETE FROM ngcp_language WHERE id = @id COLLATE NOCASE";
+        delete.CommandText = "DELETE FROM ngcp_language WHERE id = @id COLLATE Latin1_General_100_CI_AS";
         delete.Parameters.AddWithValue("@id", id);
         await delete.ExecuteNonQueryAsync();
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Countries (NGCP's canonical Country record, §4.2) ----------------------
@@ -3025,9 +2434,9 @@ app.MapDelete("/api/ngcp/region-medusa-links/{kumoRegionId}", async (int kumoReg
 // `medusa_assigned_to_store` in the currency-reference table's own history). Do not add new callers.
 
 const string CurrencyMedusaLinkSelectColumns = "kumo_currency_id, medusa_currency_code, kumo_deleted, medusa_removed, created_at, updated_at";
-static JsonObject CurrencyMedusaLinkRowToJson(SqliteDataReader reader) => new()
+static JsonObject CurrencyMedusaLinkRowToJson(SqlDataReader reader) => new()
 {
-    ["kumo_currency_id"] = reader.GetInt32(0),
+    ["kumo_currency_id"] = reader.GetInt32Any(0),
     ["medusa_currency_code"] = reader.GetString(1),
     ["kumo_deleted"] = reader.GetInt64(2) != 0,
     ["medusa_removed"] = reader.GetInt64(3) != 0,
@@ -3037,10 +2446,10 @@ static JsonObject CurrencyMedusaLinkRowToJson(SqliteDataReader reader) => new()
 
 app.MapGet("/api/ngcp/currency-medusa-links", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {CurrencyMedusaLinkSelectColumns} FROM ngcp_currency_medusa_link ORDER BY id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3048,7 +2457,7 @@ app.MapGet("/api/ngcp/currency-medusa-links", async () =>
         while (await reader.ReadAsync()) list.Add(CurrencyMedusaLinkRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 app.MapPost("/api/ngcp/currency-medusa-links", async (JsonElement body) =>
@@ -3057,10 +2466,10 @@ app.MapPost("/api/ngcp/currency-medusa-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"kumo_currency_id\"." });
     var kumoCurrencyId = idEl.GetInt32();
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
 
         string? existingCode = null;
         var existingKumoDeleted = false;
@@ -3107,7 +2516,7 @@ app.MapPost("/api/ngcp/currency-medusa-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(CurrencyMedusaLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only cleanup — never touches Medusa itself (there is no Medusa-side
@@ -3117,10 +2526,10 @@ app.MapPost("/api/ngcp/currency-medusa-links", async (JsonElement body) =>
 // currency_code — medusa_currency_creation.md §3's own warning).
 app.MapDelete("/api/ngcp/currency-medusa-links/{kumoCurrencyId}", async (int kumoCurrencyId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {CurrencyMedusaLinkSelectColumns} FROM ngcp_currency_medusa_link WHERE kumo_currency_id = @id";
         selectCmd.Parameters.AddWithValue("@id", kumoCurrencyId);
@@ -3139,7 +2548,7 @@ app.MapDelete("/api/ngcp/currency-medusa-links/{kumoCurrencyId}", async (int kum
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Location↔Medusa/Hapio links (ngcp_location_link) — ONE shared table, two focused endpoint sets ---
@@ -3171,7 +2580,7 @@ app.MapDelete("/api/ngcp/currency-medusa-links/{kumoCurrencyId}", async (int kum
 // Each DELETE below clears its own column and keeps the row alive if any OTHER system is still linked;
 // before this helper existed each endpoint checked only the single other column it knew about, so
 // adding a third would have made unlinking Medusa silently drop an Odoo link that shared the row.
-static async Task<bool> LocationLinkHasOtherAsync(SqliteConnection connection, int kumoLocationId, string exceptColumn)
+static async Task<bool> LocationLinkHasOtherAsync(SqlConnection connection, int kumoLocationId, string exceptColumn)
 {
     string[] all = { "medusa_stock_location_id", "hapio_location_id", "odoo_pos_config_id" };
     foreach (var column in all)
@@ -3188,9 +2597,9 @@ static async Task<bool> LocationLinkHasOtherAsync(SqliteConnection connection, i
 }
 
 const string LocationMedusaLinkSelectColumns = "kumo_location_id, medusa_stock_location_id, created_at, updated_at";
-static JsonObject LocationMedusaLinkRowToJson(SqliteDataReader reader) => new()
+static JsonObject LocationMedusaLinkRowToJson(SqlDataReader reader) => new()
 {
-    ["kumo_location_id"] = reader.GetInt32(0),
+    ["kumo_location_id"] = reader.GetInt32Any(0),
     ["medusa_stock_location_id"] = reader.GetString(1),
     ["created_at"] = reader.GetString(2),
     ["updated_at"] = reader.GetString(3),
@@ -3198,10 +2607,10 @@ static JsonObject LocationMedusaLinkRowToJson(SqliteDataReader reader) => new()
 
 app.MapGet("/api/ngcp/location-medusa-links", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {LocationMedusaLinkSelectColumns} FROM ngcp_location_link WHERE medusa_stock_location_id IS NOT NULL ORDER BY kumo_location_id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3209,7 +2618,7 @@ app.MapGet("/api/ngcp/location-medusa-links", async () =>
         while (await reader.ReadAsync()) list.Add(LocationMedusaLinkRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Upsert that only ever touches THIS row's medusa_stock_location_id — if a row already exists (because
@@ -3228,10 +2637,10 @@ app.MapPost("/api/ngcp/location-medusa-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"medusa_stock_location_id\"." });
     var medusaStockLocationId = slocIdEl.GetString()!;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var update = connection.CreateCommand())
@@ -3259,7 +2668,7 @@ app.MapPost("/api/ngcp/location-medusa-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(LocationMedusaLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only cleanup — never touches Medusa itself, same philosophy as region-medusa-links' DELETE
@@ -3271,10 +2680,10 @@ app.MapPost("/api/ngcp/location-medusa-links", async (JsonElement body) =>
 // was unlinked); the row is only actually deleted once both columns are empty.
 app.MapDelete("/api/ngcp/location-medusa-links/{kumoLocationId}", async (int kumoLocationId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {LocationMedusaLinkSelectColumns} FROM ngcp_location_link WHERE kumo_location_id = @id AND medusa_stock_location_id IS NOT NULL";
         selectCmd.Parameters.AddWithValue("@id", kumoLocationId);
@@ -3302,7 +2711,7 @@ app.MapDelete("/api/ngcp/location-medusa-links/{kumoLocationId}", async (int kum
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 
@@ -3315,9 +2724,9 @@ app.MapDelete("/api/ngcp/location-medusa-links/{kumoLocationId}", async (int kum
 // hapio_location_id value below is NEVER user-typed anywhere in the frontend — it always comes from
 // Hapio's own `POST /locations` response (via the proxy) right before this endpoint records it.
 const string LocationHapioLinkSelectColumns = "kumo_location_id, hapio_location_id, created_at, updated_at";
-static JsonObject LocationHapioLinkRowToJson(SqliteDataReader reader) => new()
+static JsonObject LocationHapioLinkRowToJson(SqlDataReader reader) => new()
 {
-    ["kumo_location_id"] = reader.GetInt32(0),
+    ["kumo_location_id"] = reader.GetInt32Any(0),
     ["hapio_location_id"] = reader.GetString(1),
     ["created_at"] = reader.GetString(2),
     ["updated_at"] = reader.GetString(3),
@@ -3325,10 +2734,10 @@ static JsonObject LocationHapioLinkRowToJson(SqliteDataReader reader) => new()
 
 app.MapGet("/api/ngcp/location-hapio-links", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {LocationHapioLinkSelectColumns} FROM ngcp_location_link WHERE hapio_location_id IS NOT NULL ORDER BY kumo_location_id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3336,7 +2745,7 @@ app.MapGet("/api/ngcp/location-hapio-links", async () =>
         while (await reader.ReadAsync()) list.Add(LocationHapioLinkRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Upsert that only ever touches THIS row's hapio_location_id — mirrors location-medusa-links' POST
@@ -3354,10 +2763,10 @@ app.MapPost("/api/ngcp/location-hapio-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"hapio_location_id\"." });
     var hapioLocationId = hapioIdEl.GetString()!;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var update = connection.CreateCommand())
@@ -3385,7 +2794,7 @@ app.MapPost("/api/ngcp/location-hapio-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(LocationHapioLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only cleanup — never touches Hapio itself. Unlike location-medusa-links' DELETE above (which
@@ -3399,10 +2808,10 @@ app.MapPost("/api/ngcp/location-hapio-links", async (JsonElement body) =>
 // empty.
 app.MapDelete("/api/ngcp/location-hapio-links/{kumoLocationId}", async (int kumoLocationId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {LocationHapioLinkSelectColumns} FROM ngcp_location_link WHERE kumo_location_id = @id AND hapio_location_id IS NOT NULL";
         selectCmd.Parameters.AddWithValue("@id", kumoLocationId);
@@ -3430,7 +2839,7 @@ app.MapDelete("/api/ngcp/location-hapio-links/{kumoLocationId}", async (int kumo
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Location↔Odoo POS links — third column of the SAME ngcp_location_link row ---------------------
@@ -3444,20 +2853,20 @@ app.MapDelete("/api/ngcp/location-hapio-links/{kumoLocationId}", async (int kumo
 // Location — the lounge's main till. If a venue ever needs several, this becomes a join table and the
 // column is migrated into it; nothing else about the hub row changes.
 const string LocationOdooLinkSelectColumns = "kumo_location_id, odoo_pos_config_id, created_at, updated_at";
-static JsonObject LocationOdooLinkRowToJson(SqliteDataReader reader) => new()
+static JsonObject LocationOdooLinkRowToJson(SqlDataReader reader) => new()
 {
-    ["kumo_location_id"] = reader.GetInt32(0),
-    ["odoo_pos_config_id"] = reader.GetInt32(1),
+    ["kumo_location_id"] = reader.GetInt32Any(0),
+    ["odoo_pos_config_id"] = reader.GetInt32Any(1),
     ["created_at"] = reader.GetString(2),
     ["updated_at"] = reader.GetString(3),
 };
 
 app.MapGet("/api/ngcp/location-odoo-links", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {LocationOdooLinkSelectColumns} FROM ngcp_location_link WHERE odoo_pos_config_id IS NOT NULL ORDER BY kumo_location_id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3465,7 +2874,7 @@ app.MapGet("/api/ngcp/location-odoo-links", async () =>
         while (await reader.ReadAsync()) list.Add(LocationOdooLinkRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // UPSERT, like the Article↔Odoo pairing and unlike the two older location endpoints: this id IS picked
@@ -3480,10 +2889,10 @@ app.MapPost("/api/ngcp/location-odoo-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"odoo_pos_config_id\"." });
     var odooPosConfigId = posEl.GetInt32();
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var update = connection.CreateCommand())
@@ -3511,17 +2920,17 @@ app.MapPost("/api/ngcp/location-odoo-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(LocationOdooLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only, like its two siblings: forgets the pairing, never touches the Point of Sale in Odoo —
 // which this app could not delete anyway, `unlink` being allow-listed on no model.
 app.MapDelete("/api/ngcp/location-odoo-links/{kumoLocationId}", async (int kumoLocationId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {LocationOdooLinkSelectColumns} FROM ngcp_location_link WHERE kumo_location_id = @id AND odoo_pos_config_id IS NOT NULL";
         selectCmd.Parameters.AddWithValue("@id", kumoLocationId);
@@ -3549,7 +2958,7 @@ app.MapDelete("/api/ngcp/location-odoo-links/{kumoLocationId}", async (int kumoL
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Article↔Medusa links (ngcp_article_medusa_link) ------------------------------------------------
@@ -3567,9 +2976,9 @@ app.MapDelete("/api/ngcp/location-odoo-links/{kumoLocationId}", async (int kumoL
 // specifically so every existing `reader.Get*(n)` ordinal below keeps working unchanged — only the new
 // index 5 needed adding.
 const string ArticleMedusaLinkSelectColumns = "kumo_article_id, medusa_product_id, medusa_variant_id, created_at, updated_at, hapio_service_id, odoo_product_tmpl_id";
-static JsonObject ArticleMedusaLinkRowToJson(SqliteDataReader reader) => new()
+static JsonObject ArticleMedusaLinkRowToJson(SqlDataReader reader) => new()
 {
-    ["kumo_article_id"] = reader.GetInt32(0),
+    ["kumo_article_id"] = reader.GetInt32Any(0),
     // Nullable since 2026-09-15 — this row is the NGCP hub record for a product across tcPOS/Medusa/
     // Hapio/Odoo, so a Medusa product is no longer a precondition for it existing. See the
     // medusa_product_id nullable-relax migration in the SQLite init above.
@@ -3578,15 +2987,15 @@ static JsonObject ArticleMedusaLinkRowToJson(SqliteDataReader reader) => new()
     ["created_at"] = reader.GetString(3),
     ["updated_at"] = reader.GetString(4),
     ["hapio_service_id"] = reader.IsDBNull(5) ? null : reader.GetString(5),
-    ["odoo_product_tmpl_id"] = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+    ["odoo_product_tmpl_id"] = reader.IsDBNull(6) ? null : reader.GetInt32Any(6),
 };
 
 app.MapGet("/api/ngcp/article-medusa-links", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {ArticleMedusaLinkSelectColumns} FROM ngcp_article_medusa_link ORDER BY kumo_article_id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3594,7 +3003,7 @@ app.MapGet("/api/ngcp/article-medusa-links", async () =>
         while (await reader.ReadAsync()) list.Add(ArticleMedusaLinkRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Full-replace upsert — the frontend always sends the complete
@@ -3611,10 +3020,10 @@ app.MapPost("/api/ngcp/article-medusa-links", async (JsonElement body) =>
         ? variantIdEl.GetString()
         : null;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var update = connection.CreateCommand())
@@ -3644,7 +3053,7 @@ app.MapPost("/api/ngcp/article-medusa-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(ArticleMedusaLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only cleanup — never touches Medusa itself, same philosophy as location-medusa-links' DELETE
@@ -3652,10 +3061,10 @@ app.MapPost("/api/ngcp/article-medusa-links", async (JsonElement body) =>
 // itself is left exactly as it was (a separate, explicit action would be needed to also remove it).
 app.MapDelete("/api/ngcp/article-medusa-links/{kumoArticleId}", async (int kumoArticleId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {ArticleMedusaLinkSelectColumns} FROM ngcp_article_medusa_link WHERE kumo_article_id = @id";
         selectCmd.Parameters.AddWithValue("@id", kumoArticleId);
@@ -3674,7 +3083,7 @@ app.MapDelete("/api/ngcp/article-medusa-links/{kumoArticleId}", async (int kumoA
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Article↔Hapio Service pairing (shares ngcp_article_medusa_link's own hapio_service_id column) ----
@@ -3697,10 +3106,10 @@ app.MapPost("/api/ngcp/article-hapio-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"hapio_service_id\"." });
     var hapioServiceId = svcEl.GetString()!;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using var update = connection.CreateCommand();
@@ -3719,7 +3128,7 @@ app.MapPost("/api/ngcp/article-hapio-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(ArticleMedusaLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only cleanup — never touches Hapio itself, same philosophy as article-medusa-links' DELETE
@@ -3727,10 +3136,10 @@ app.MapPost("/api/ngcp/article-hapio-links", async (JsonElement body) =>
 // it alive) — the Hapio Service stays exactly as it was in Hapio, just no longer paired to this Article.
 app.MapDelete("/api/ngcp/article-hapio-links/{kumoArticleId}", async (int kumoArticleId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {ArticleMedusaLinkSelectColumns} FROM ngcp_article_medusa_link WHERE kumo_article_id = @id";
         selectCmd.Parameters.AddWithValue("@id", kumoArticleId);
@@ -3751,7 +3160,7 @@ app.MapDelete("/api/ngcp/article-hapio-links/{kumoArticleId}", async (int kumoAr
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Article ↔ Odoo product pairing (shares ngcp_article_medusa_link's odoo_product_tmpl_id column) ---
@@ -3779,18 +3188,19 @@ app.MapPost("/api/ngcp/article-odoo-links", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"odoo_product_tmpl_id\"." });
     var odooProductTmplId = odooEl.GetInt32();
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var upsert = connection.CreateCommand())
         {
             upsert.CommandText = @"
-                INSERT INTO ngcp_article_medusa_link (kumo_article_id, odoo_product_tmpl_id, created_at, updated_at)
-                VALUES (@id, @odoo, @now, @now)
-                ON CONFLICT(kumo_article_id) DO UPDATE SET odoo_product_tmpl_id = @odoo, updated_at = @now";
+                UPDATE ngcp_article_medusa_link SET odoo_product_tmpl_id = @odoo, updated_at = @now WHERE kumo_article_id = @id;
+                IF @@ROWCOUNT = 0
+                    INSERT INTO ngcp_article_medusa_link (kumo_article_id, odoo_product_tmpl_id, created_at, updated_at)
+                    VALUES (@id, @odoo, @now, @now);";
             upsert.Parameters.AddWithValue("@id", kumoArticleId);
             upsert.Parameters.AddWithValue("@odoo", odooProductTmplId);
             upsert.Parameters.AddWithValue("@now", now);
@@ -3804,7 +3214,7 @@ app.MapPost("/api/ngcp/article-odoo-links", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(ArticleMedusaLinkRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Clears only odoo_product_tmpl_id. If that leaves the row with no counterpart in ANY system the row
@@ -3812,10 +3222,10 @@ app.MapPost("/api/ngcp/article-odoo-links", async (JsonElement body) =>
 // behind — mirroring how the Odoo/Medusa halves behaved in the standalone table this replaced.
 app.MapDelete("/api/ngcp/article-odoo-links/{kumoArticleId}", async (int kumoArticleId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {ArticleMedusaLinkSelectColumns} FROM ngcp_article_medusa_link WHERE kumo_article_id = @id";
         selectCmd.Parameters.AddWithValue("@id", kumoArticleId);
@@ -3840,7 +3250,7 @@ app.MapDelete("/api/ngcp/article-odoo-links/{kumoArticleId}", async (int kumoArt
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Checkout context (Hapio ticket → Medusa cart line → WOND order) — read-only lookup -------------
@@ -3871,32 +3281,32 @@ app.MapGet("/api/ngcp/checkout-context", async (string? hapio_location_id, strin
         return Results.BadRequest(new { error = "Missing \"hapio_service_id\"." });
 
     int? kumoLocationId = null;
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT kumo_location_id FROM ngcp_location_link WHERE hapio_location_id = @hid";
         cmd.Parameters.AddWithValue("@hid", hapio_location_id);
         var result = await cmd.ExecuteScalarAsync();
         if (result is not null && result is not DBNull) kumoLocationId = Convert.ToInt32(result);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
     if (kumoLocationId is null)
         return Results.NotFound(new { error = "This Hapio Location isn't linked to a tcPOS Location yet — link it on the Manage Locations tab first." });
 
     JsonObject? articleLink = null;
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {ArticleMedusaLinkSelectColumns} FROM ngcp_article_medusa_link WHERE hapio_service_id = @sid";
         cmd.Parameters.AddWithValue("@sid", hapio_service_id);
         using var reader = await cmd.ExecuteReaderAsync();
         if (await reader.ReadAsync()) articleLink = ArticleMedusaLinkRowToJson(reader);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
     if (articleLink is null)
         return Results.NotFound(new { error = "This Hapio Service isn't matched to a tcPOS Article yet — match it on the Manage Articles tab's \"Hapio Service\" sub-tab first." });
     if (articleLink["medusa_variant_id"] is null)
@@ -3917,7 +3327,7 @@ app.MapGet("/api/ngcp/checkout-context", async (string? hapio_location_id, strin
 // tcPOS-side id, which a Medusa-only Stock Location never has). Presence of a row here is the
 // ENTIRE flag — no boolean column to flip, just "is this Medusa Stock Location id in this table."
 const string MedusaOnlyStockLocationSelectColumns = "medusa_stock_location_id, created_at, updated_at";
-static JsonObject MedusaOnlyStockLocationRowToJson(SqliteDataReader reader) => new()
+static JsonObject MedusaOnlyStockLocationRowToJson(SqlDataReader reader) => new()
 {
     ["medusa_stock_location_id"] = reader.GetString(0),
     ["created_at"] = reader.GetString(1),
@@ -3926,10 +3336,10 @@ static JsonObject MedusaOnlyStockLocationRowToJson(SqliteDataReader reader) => n
 
 app.MapGet("/api/ngcp/medusa-only-stock-locations", async () =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT {MedusaOnlyStockLocationSelectColumns} FROM ngcp_medusa_only_stock_location ORDER BY medusa_stock_location_id";
         using var reader = await cmd.ExecuteReaderAsync();
@@ -3937,7 +3347,7 @@ app.MapGet("/api/ngcp/medusa-only-stock-locations", async () =>
         while (await reader.ReadAsync()) list.Add(MedusaOnlyStockLocationRowToJson(reader));
         return Results.Ok(list);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Set once, right after a Stock Location is created directly in Medusa with no tcPOS counterpart
@@ -3950,10 +3360,10 @@ app.MapPost("/api/ngcp/medusa-only-stock-locations", async (JsonElement body) =>
         return Results.BadRequest(new { error = "Missing \"medusa_stock_location_id\"." });
     var medusaStockLocationId = idEl.GetString()!;
 
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         var now = DateTime.UtcNow.ToString("O");
 
         using (var update = connection.CreateCommand())
@@ -3979,7 +3389,7 @@ app.MapPost("/api/ngcp/medusa-only-stock-locations", async (JsonElement body) =>
         await savedReader.ReadAsync();
         return Results.Ok(MedusaOnlyStockLocationRowToJson(savedReader));
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // Ledger-only unflag — never touches Medusa. Lets an admin undo a mistaken flag; the Stock Location
@@ -3987,10 +3397,10 @@ app.MapPost("/api/ngcp/medusa-only-stock-locations", async (JsonElement body) =>
 // Stock Location with no tcPOS counterpart — nothing here is deleted from Medusa itself.
 app.MapDelete("/api/ngcp/medusa-only-stock-locations/{medusaStockLocationId}", async (string medusaStockLocationId) =>
 {
-    await sqliteLock.WaitAsync();
+    await dbLock.WaitAsync();
     try
     {
-        using var connection = await OpenSqliteConnectionAsync();
+        using var connection = await OpenDbConnectionAsync();
         using var selectCmd = connection.CreateCommand();
         selectCmd.CommandText = $"SELECT {MedusaOnlyStockLocationSelectColumns} FROM ngcp_medusa_only_stock_location WHERE medusa_stock_location_id = @id";
         selectCmd.Parameters.AddWithValue("@id", medusaStockLocationId);
@@ -4009,7 +3419,7 @@ app.MapDelete("/api/ngcp/medusa-only-stock-locations/{medusaStockLocationId}", a
 
         return Results.Ok(removed);
     }
-    finally { sqliteLock.Release(); }
+    finally { dbLock.Release(); }
 });
 
 // --- Lounges (the ownership ledger, §2.2/§2.3) -------------------------------
@@ -4138,7 +3548,7 @@ app.MapGet("/api/ngcp/locations", async () =>
 // empty too, else seed fresh, then strip the legacy JSON keys" story. Runs before anything else
 // startup-related touches either store, so the JSON summary below and every request after this
 // point already sees the post-migration state of both files.
-await EnsureSqliteReferenceDataAsync();
+var dbServerInfo = await EnsureDatabaseAsync();
 
 // Ensure ngcp-store.json exists (and has the Connections placeholders
 // backfilled) the moment the backend starts, rather than waiting for the
@@ -4152,9 +3562,9 @@ var startupStore = await LoadStoreAsync();
 
 async Task<(long Total, long Archived)> CountSqliteReferenceTableAsync(string table)
 {
-    using var connection = await OpenSqliteConnectionAsync();
+    using var connection = await OpenDbConnectionAsync();
     using var cmd = connection.CreateCommand();
-    cmd.CommandText = $"SELECT COUNT(*), COUNT(*) FILTER (WHERE archived = 1) FROM {table}";
+    cmd.CommandText = $"SELECT COUNT_BIG(*), ISNULL(SUM(CASE WHEN archived = 1 THEN CAST(1 AS BIGINT) ELSE 0 END), 0) FROM {table}";
     using var reader = await cmd.ExecuteReaderAsync();
     await reader.ReadAsync();
     return (reader.GetInt64(0), reader.GetInt64(1));
@@ -4174,8 +3584,8 @@ var (currencyRefTotal, currencyRefArchived) = await CountSqliteReferenceTableAsy
 Console.WriteLine("============================================================");
 Console.WriteLine($"NGCP ledger file (this process reads/writes exactly this path):");
 Console.WriteLine($"  {ledgerPath}");
-Console.WriteLine($"NGCP SQLite database (Country/Currency reference, Languages, Currency-Medusa links):");
-Console.WriteLine($"  {sqlitePath}");
+Console.WriteLine($"NGCP database (SQL Server, credentials from backend/.env):");
+Console.WriteLine($"  {dbServerInfo}");
 Console.WriteLine($"Countries in it right now: {startupStore.Countries.Count} ({string.Join(", ", startupStore.Countries.Select(c => c["iso2"]?.ToString() ?? "?"))})");
 Console.WriteLine($"Country reference table: {countryRefTotal} entries ({countryRefArchived} archived)");
 Console.WriteLine($"Currency reference table: {currencyRefTotal} entries ({currencyRefArchived} archived)");
@@ -4250,7 +3660,7 @@ Console.WriteLine("============================================================"
 // formatted_read_group) and writes to Medusa's Admin API.
 var odooMedusaSync = new OdooMedusaSyncService(
     app.Services.GetRequiredService<IHttpClientFactory>(),
-    sqliteConnectionString,
+    dbConnectionString,
     async () => (await LoadStoreAsync()).Connections,
     (system, method, target, body, status, ok, response) => LogApiCallAsync(system, method, target, body, status, ok, response));
 await odooMedusaSync.EnsureSchemaAsync();
@@ -4366,7 +3776,7 @@ app.MapPost("/api/sync/odoo-medusa/webhook/{secret}", async (string secret, Http
 // Server-side, with the STORED Odoo connection; the /api/odoo/proxy allow-list is NOT widened.
 var simulatorFleet = new SimulatorFleetService(
     app.Services.GetRequiredService<IHttpClientFactory>(),
-    sqliteConnectionString,
+    dbConnectionString,
     async () => (await LoadStoreAsync()).Connections,
     (system, method, target, body, status, ok, response) => LogApiCallAsync(system, method, target, body, status, ok, response));
 await simulatorFleet.EnsureSchemaAsync();

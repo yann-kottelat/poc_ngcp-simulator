@@ -57,7 +57,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 
 public delegate Task SyncCallLogger(string system, string method, Uri target, string? requestBody, int status, bool ok, string responseBody);
 
@@ -159,121 +159,16 @@ public sealed class OdooMedusaSyncService
     // Storage
     // =========================================================================
 
+    // Since 2026-11-30 the tables live in SQL Server and are created from Database/schema.sql (NgcpDb.EnsureSchemaAsync,
+    // at startup). Only the settings row is created here, with a fresh webhook secret, when it does not exist yet.
     public async Task EnsureSchemaAsync()
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
-        var cmd = c.CreateCommand();
-        cmd.CommandText = @"
-            CREATE TABLE IF NOT EXISTS ngcp_odoo_medusa_sync_settings (
-                id                  INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
-                category_ids        TEXT    NOT NULL DEFAULT '[]',
-                include_children    INTEGER NOT NULL DEFAULT 1,
-                poll_minutes        INTEGER NOT NULL DEFAULT 10,
-                mirror_categories   INTEGER NOT NULL DEFAULT 1,
-                sales_channel_ids   TEXT    NOT NULL DEFAULT '[]',
-                webhook_enabled     INTEGER NOT NULL DEFAULT 0,
-                webhook_secret      TEXT    NOT NULL,
-                cursor              TEXT,
-                last_full_at        TEXT,
-                updated_at          TEXT    NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ngcp_odoo_medusa_product_sync (
-                odoo_product_tmpl_id INTEGER NOT NULL PRIMARY KEY,
-                medusa_product_id    TEXT,
-                odoo_name            TEXT,
-                odoo_write_date      TEXT,
-                fingerprint          TEXT,
-                state                TEXT    NOT NULL,
-                variant_map          TEXT    NOT NULL DEFAULT '{}',
-                last_synced_at       TEXT,
-                last_error           TEXT,
-                updated_at           TEXT    NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ngcp_odoo_medusa_category_sync (
-                odoo_categ_id        INTEGER NOT NULL PRIMARY KEY,
-                medusa_category_id   TEXT    NOT NULL,
-                fingerprint          TEXT,
-                updated_at           TEXT    NOT NULL
-            );";
-        await cmd.ExecuteNonQueryAsync();
-
-        // Added the same day (outbox follow-up) — a database created by the first cut lacks it.
-        var has = c.CreateCommand();
-        has.CommandText = "SELECT COUNT(*) FROM pragma_table_info('ngcp_odoo_medusa_sync_settings') WHERE name = 'change_source'";
-        if (Convert.ToInt64(await has.ExecuteScalarAsync()) == 0)
-        {
-            var alter = c.CreateCommand();
-            alter.CommandText = "ALTER TABLE ngcp_odoo_medusa_sync_settings ADD COLUMN change_source TEXT NOT NULL DEFAULT 'write_date'";
-            await alter.ExecuteNonQueryAsync();
-        }
-        has.CommandText = "SELECT COUNT(*) FROM pragma_table_info('ngcp_odoo_medusa_sync_settings') WHERE name = 'push_enabled'";
-        if (Convert.ToInt64(await has.ExecuteScalarAsync()) == 0)
-        {
-            var alter = c.CreateCommand();
-            alter.CommandText = "ALTER TABLE ngcp_odoo_medusa_sync_settings ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 0";
-            await alter.ExecuteNonQueryAsync();
-        }
-        has.CommandText = "SELECT COUNT(*) FROM pragma_table_info('ngcp_odoo_medusa_sync_settings') WHERE name = 'outbox_expected_database'";
-        if (Convert.ToInt64(await has.ExecuteScalarAsync()) == 0)
-        {
-            var alter = c.CreateCommand();
-            alter.CommandText = "ALTER TABLE ngcp_odoo_medusa_sync_settings ADD COLUMN outbox_expected_database TEXT";
-            await alter.ExecuteNonQueryAsync();
-        }
-        // Inbox (2026-11-27, Odoo outbox v1): every event accepted from Odoo, then processed in the background.
-        var inbox = c.CreateCommand();
-        inbox.CommandText = @"
-            CREATE TABLE IF NOT EXISTS ngcp_outbox_inbox (
-                event_uid         TEXT    NOT NULL PRIMARY KEY,
-                seq               INTEGER,
-                entity            TEXT    NOT NULL,
-                entity_id         INTEGER NOT NULL,
-                event_type        TEXT,
-                origin            TEXT,
-                company_id        INTEGER,
-                occurred_at       TEXT,
-                received_at       TEXT    NOT NULL,
-                odoo_database     TEXT,
-                batch_id          TEXT,
-                state             TEXT    NOT NULL CHECK (state IN ('pending','processed','failed','gave_up')),
-                attempts          INTEGER NOT NULL DEFAULT 0,
-                next_at           TEXT,
-                processed_at      TEXT,
-                run_id            TEXT,
-                action            TEXT,
-                medusa_product_id TEXT,
-                detail            TEXT,
-                raw               TEXT
-            );
-            CREATE INDEX IF NOT EXISTS ix_ngcp_outbox_inbox_due ON ngcp_outbox_inbox (state, next_at);";
-        await inbox.ExecuteNonQueryAsync();
-        // Push trace (2026-11-17, "There should be a trace as well in the simulator (recorded as a push)"):
-        // one row per push received from Odoo, accepted or not — persisted, unlike the in-memory run history.
-        var pl = c.CreateCommand();
-        pl.CommandText = @"
-            CREATE TABLE IF NOT EXISTS ngcp_odoo_medusa_push_log (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                received_at      TEXT    NOT NULL,
-                remote_ip        TEXT,
-                odoo_database    TEXT,
-                outbox_row_ids   TEXT    NOT NULL DEFAULT '[]',
-                product_tmpl_ids TEXT    NOT NULL DEFAULT '[]',
-                categ_ids        TEXT    NOT NULL DEFAULT '[]',
-                http_status      INTEGER NOT NULL,
-                outcome          TEXT    NOT NULL,
-                run_id           TEXT,
-                summary          TEXT,
-                results          TEXT,
-                error            TEXT,
-                duration_ms      INTEGER NOT NULL DEFAULT 0
-            );";
-        await pl.ExecuteNonQueryAsync();
-
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var ins = c.CreateCommand();
-        ins.CommandText = "INSERT OR IGNORE INTO ngcp_odoo_medusa_sync_settings (id, webhook_secret, updated_at) VALUES (1, $s, $u)";
-        ins.Parameters.AddWithValue("$s", NewSecret());
-        ins.Parameters.AddWithValue("$u", Now());
+        ins.CommandText = @"INSERT INTO ngcp_odoo_medusa_sync_settings (id, webhook_secret, updated_at)
+                            SELECT 1, @s, @u WHERE NOT EXISTS (SELECT 1 FROM ngcp_odoo_medusa_sync_settings WHERE id = 1)";
+        ins.Parameters.AddWithValue("@s", NewSecret());
+        ins.Parameters.AddWithValue("@u", Now());
         await ins.ExecuteNonQueryAsync();
     }
 
@@ -282,10 +177,9 @@ public sealed class OdooMedusaSyncService
 
     public async Task<OdooMedusaSyncSettings> GetSettingsAsync()
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT category_ids, include_children, poll_minutes, mirror_categories, sales_channel_ids, webhook_enabled, webhook_secret, cursor, last_full_at, change_source, push_enabled, outbox_expected_database FROM ngcp_odoo_medusa_sync_settings WHERE id = 1";
+        cmd.CommandText = "SELECT category_ids, include_children, poll_minutes, mirror_categories, sales_channel_ids, webhook_enabled, webhook_secret, [cursor], last_full_at, change_source, push_enabled, outbox_expected_database FROM ngcp_odoo_medusa_sync_settings WHERE id = 1";
         await using var r = await cmd.ExecuteReaderAsync();
         if (!await r.ReadAsync()) throw new InvalidOperationException("sync settings row missing");
         return new OdooMedusaSyncSettings(
@@ -350,37 +244,35 @@ public sealed class OdooMedusaSyncService
         if (body.TryGetProperty("webhook_enabled", out var we) && (we.ValueKind is JsonValueKind.True or JsonValueKind.False))
             webhookEnabled = we.GetBoolean();
 
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
-        cmd.CommandText = @"UPDATE ngcp_odoo_medusa_sync_settings SET category_ids=$c, include_children=$i, poll_minutes=$p,
-            mirror_categories=$m, sales_channel_ids=$s, webhook_enabled=$w, change_source=$cs, push_enabled=$pe, outbox_expected_database=$ed, updated_at=$u" + (resetCursor ? ", cursor=NULL" : "") + " WHERE id=1";
-        cmd.Parameters.AddWithValue("$c", JsonSerializer.Serialize(categories));
-        cmd.Parameters.AddWithValue("$i", includeChildren ? 1 : 0);
-        cmd.Parameters.AddWithValue("$p", poll);
-        cmd.Parameters.AddWithValue("$m", mirror ? 1 : 0);
-        cmd.Parameters.AddWithValue("$s", JsonSerializer.Serialize(channels));
-        cmd.Parameters.AddWithValue("$w", webhookEnabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("$cs", changeSource);
-        cmd.Parameters.AddWithValue("$pe", pushEnabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("$ed", (object?)expectedDb ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$u", Now());
+        cmd.CommandText = @"UPDATE ngcp_odoo_medusa_sync_settings SET category_ids=@c, include_children=@i, poll_minutes=@p,
+            mirror_categories=@m, sales_channel_ids=@s, webhook_enabled=@w, change_source=@cs, push_enabled=@pe, outbox_expected_database=@ed, updated_at=@u" + (resetCursor ? ", [cursor]=NULL" : "") + " WHERE id=1";
+        cmd.Parameters.AddWithValue("@c", JsonSerializer.Serialize(categories));
+        cmd.Parameters.AddWithValue("@i", includeChildren ? 1 : 0);
+        cmd.Parameters.AddWithValue("@p", poll);
+        cmd.Parameters.AddWithValue("@m", mirror ? 1 : 0);
+        cmd.Parameters.AddWithValue("@s", JsonSerializer.Serialize(channels));
+        cmd.Parameters.AddWithValue("@w", webhookEnabled ? 1 : 0);
+        cmd.Parameters.AddWithValue("@cs", changeSource);
+        cmd.Parameters.AddWithValue("@pe", pushEnabled ? 1 : 0);
+        cmd.Parameters.AddWithValue("@ed", (object?)expectedDb ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@u", Now());
         await cmd.ExecuteNonQueryAsync();
         return await GetSettingsAsync();
     }
 
     public async Task<OdooMedusaSyncSettings> RotateSecretAsync()
     {
-        await ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET webhook_secret=$s, updated_at=$u WHERE id=1", ("$s", NewSecret()), ("$u", Now()));
+        await ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET webhook_secret=@s, updated_at=@u WHERE id=1", ("@s", NewSecret()), ("@u", Now()));
         return await GetSettingsAsync();
     }
 
-    public Task ResetCursorAsync() => ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET cursor=NULL, updated_at=$u WHERE id=1", ("$u", Now()));
+    public Task ResetCursorAsync() => ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET [cursor]=NULL, updated_at=@u WHERE id=1", ("@u", Now()));
 
     private async Task ExecAsync(string sql, params (string, object?)[] args)
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
         cmd.CommandText = sql;
         foreach (var (k, v) in args) cmd.Parameters.AddWithValue(k, v ?? DBNull.Value);
@@ -399,8 +291,7 @@ public sealed class OdooMedusaSyncService
     private async Task<Dictionary<int, ProductState>> LoadStatesAsync()
     {
         var map = new Dictionary<int, ProductState>();
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT odoo_product_tmpl_id, medusa_product_id, fingerprint, state, variant_map FROM ngcp_odoo_medusa_product_sync";
         await using var r = await cmd.ExecuteReaderAsync();
@@ -420,29 +311,30 @@ public sealed class OdooMedusaSyncService
     }
 
     private Task SaveStateAsync(int odooId, string? medusaId, string? name, string? writeDate, string? fingerprint, string state, Dictionary<string, string>? variantMap, string? error, bool synced)
-        => ExecAsync(@"INSERT INTO ngcp_odoo_medusa_product_sync
-                (odoo_product_tmpl_id, medusa_product_id, odoo_name, odoo_write_date, fingerprint, state, variant_map, last_synced_at, last_error, updated_at)
-            VALUES ($id, $m, $n, $w, $f, $s, COALESCE($v, '{}'), $ls, $e, $u)
-            ON CONFLICT(odoo_product_tmpl_id) DO UPDATE SET
-                medusa_product_id = COALESCE($m, medusa_product_id),
-                odoo_name = COALESCE($n, odoo_name),
-                odoo_write_date = COALESCE($w, odoo_write_date),
-                fingerprint = CASE WHEN $f IS NULL AND $s = 'error' THEN fingerprint ELSE $f END,
-                state = $s,
-                variant_map = COALESCE($v, variant_map),
-                last_synced_at = COALESCE($ls, last_synced_at),
-                last_error = $e,
-                updated_at = $u",
-            ("$id", odooId), ("$m", medusaId), ("$n", name), ("$w", writeDate), ("$f", fingerprint), ("$s", state),
-            ("$v", variantMap is null ? null : JsonSerializer.Serialize(variantMap)), ("$ls", synced ? Now() : null), ("$e", error), ("$u", Now()));
+        => ExecAsync(@"UPDATE ngcp_odoo_medusa_product_sync SET
+                medusa_product_id = COALESCE(@m, medusa_product_id),
+                odoo_name = COALESCE(@n, odoo_name),
+                odoo_write_date = COALESCE(@w, odoo_write_date),
+                fingerprint = CASE WHEN @f IS NULL AND @s = 'error' THEN fingerprint ELSE @f END,
+                state = @s,
+                variant_map = COALESCE(@v, variant_map),
+                last_synced_at = COALESCE(@ls, last_synced_at),
+                last_error = @e,
+                updated_at = @u
+            WHERE odoo_product_tmpl_id = @id;
+            IF @@ROWCOUNT = 0
+                INSERT INTO ngcp_odoo_medusa_product_sync
+                    (odoo_product_tmpl_id, medusa_product_id, odoo_name, odoo_write_date, fingerprint, state, variant_map, last_synced_at, last_error, updated_at)
+                VALUES (@id, @m, @n, @w, @f, @s, COALESCE(@v, N'{}'), @ls, @e, @u);",
+            ("@id", odooId), ("@m", medusaId), ("@n", name), ("@w", writeDate), ("@f", fingerprint), ("@s", state),
+            ("@v", variantMap is null ? null : JsonSerializer.Serialize(variantMap)), ("@ls", synced ? Now() : null), ("@e", error), ("@u", Now()));
 
     public async Task<List<Dictionary<string, object?>>> ListProductStatesAsync()
     {
         var rows = new List<Dictionary<string, object?>>();
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT odoo_product_tmpl_id, medusa_product_id, odoo_name, odoo_write_date, state, variant_map, last_synced_at, last_error, updated_at FROM ngcp_odoo_medusa_product_sync ORDER BY odoo_name COLLATE NOCASE";
+        cmd.CommandText = "SELECT odoo_product_tmpl_id, medusa_product_id, odoo_name, odoo_write_date, state, variant_map, last_synced_at, last_error, updated_at FROM ngcp_odoo_medusa_product_sync ORDER BY odoo_name COLLATE Latin1_General_100_CI_AS";
         await using var r = await cmd.ExecuteReaderAsync();
         while (await r.ReadAsync())
         {
@@ -480,13 +372,12 @@ public sealed class OdooMedusaSyncService
 
         // --- NGCP state ---------------------------------------------------------------
         string? stateMedusaId = null, stateFingerprint = null, stateName = null;
-        await using (var c = new SqliteConnection(_sqlite))
+        await using (var c = await NgcpDb.OpenAsync(_sqlite))
         {
-            await c.OpenAsync();
             var cmd = c.CreateCommand();
             cmd.CommandText = @"SELECT medusa_product_id, odoo_name, odoo_write_date, fingerprint, state, variant_map, last_synced_at, last_error, updated_at
-                FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = $id";
-            cmd.Parameters.AddWithValue("$id", odooId);
+                FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = @id";
+            cmd.Parameters.AddWithValue("@id", odooId);
             await using var r = await cmd.ExecuteReaderAsync();
             if (await r.ReadAsync())
             {
@@ -508,20 +399,19 @@ public sealed class OdooMedusaSyncService
             }
         }
         string? hubMedusaId = null;
-        try { hubMedusaId = await HubMedusaIdAsync(odooId); } catch (Exception e) when (e is SqliteException or InvalidOperationException) { }
+        try { hubMedusaId = await HubMedusaIdAsync(odooId); } catch (Exception e) when (e is SqlException or InvalidOperationException) { }
         result["hub_medusa_product_id"] = hubMedusaId;
 
         // inbox history
         var inbox = new JsonArray();
-        await using (var c = new SqliteConnection(_sqlite))
+        await using (var c = await NgcpDb.OpenAsync(_sqlite))
         {
-            await c.OpenAsync();
             var cmd = c.CreateCommand();
             cmd.CommandText = @"SELECT event_uid, seq, event_type, origin, occurred_at, received_at, state, attempts, action, medusa_product_id, detail
-                FROM ngcp_outbox_inbox WHERE entity = 'product' AND entity_id = $id ORDER BY received_at DESC LIMIT 30";
-            cmd.Parameters.AddWithValue("$id", odooId);
+                FROM ngcp_outbox_inbox WHERE entity = 'product' AND entity_id = @id ORDER BY received_at DESC OFFSET 0 ROWS FETCH NEXT 30 ROWS ONLY";
+            cmd.Parameters.AddWithValue("@id", odooId);
             await using var r = await cmd.ExecuteReaderAsync();
-            string? S(SqliteDataReader rd, int i) => rd.IsDBNull(i) ? null : rd.GetValue(i)?.ToString();
+            string? S(SqlDataReader rd, int i) => rd.IsDBNull(i) ? null : rd.GetValue(i)?.ToString();
             while (await r.ReadAsync())
                 inbox.Add(new JsonObject
                 {
@@ -810,12 +700,11 @@ public sealed class OdooMedusaSyncService
         {
             string? stateMedusaId = null;
             var hasState = false;
-            await using (var c = new SqliteConnection(_sqlite))
+            await using (var c = await NgcpDb.OpenAsync(_sqlite))
             {
-                await c.OpenAsync();
                 var cmd = c.CreateCommand();
-                cmd.CommandText = "SELECT medusa_product_id FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = $id";
-                cmd.Parameters.AddWithValue("$id", odooId);
+                cmd.CommandText = "SELECT medusa_product_id FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = @id";
+                cmd.Parameters.AddWithValue("@id", odooId);
                 await using var r = await cmd.ExecuteReaderAsync();
                 if (await r.ReadAsync()) { hasState = true; stateMedusaId = r.IsDBNull(0) ? null : r.GetString(0); }
             }
@@ -870,18 +759,17 @@ public sealed class OdooMedusaSyncService
                 catch (SyncUpstreamException e) { return new RemoveOutcome(502, new { error = $"Medusa refused the deletion — nothing was changed in NGCP. {e.Message}" }); }
             }
 
-            await ExecAsync("DELETE FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = $id", ("$id", odooId));
-            await using (var c = new SqliteConnection(_sqlite))
+            await ExecAsync("DELETE FROM ngcp_odoo_medusa_product_sync WHERE odoo_product_tmpl_id = @id", ("@id", odooId));
+            await using (var c = await NgcpDb.OpenAsync(_sqlite))
             {
-                await c.OpenAsync();
                 if (await HubAvailableAsync(c) && medusaId is not null)
                 {
                     var upd = c.CreateCommand();
-                    upd.CommandText = @"UPDATE ngcp_article_medusa_link SET medusa_product_id = NULL, medusa_variant_id = NULL, updated_at = $u
-                        WHERE odoo_product_tmpl_id = $id AND medusa_product_id = $m";
-                    upd.Parameters.AddWithValue("$u", Now());
-                    upd.Parameters.AddWithValue("$id", odooId);
-                    upd.Parameters.AddWithValue("$m", medusaId);
+                    upd.CommandText = @"UPDATE ngcp_article_medusa_link SET medusa_product_id = NULL, medusa_variant_id = NULL, updated_at = @u
+                        WHERE odoo_product_tmpl_id = @id AND medusa_product_id = @m";
+                    upd.Parameters.AddWithValue("@u", Now());
+                    upd.Parameters.AddWithValue("@id", odooId);
+                    upd.Parameters.AddWithValue("@m", medusaId);
                     await upd.ExecuteNonQueryAsync();
                 }
             }
@@ -904,8 +792,7 @@ public sealed class OdooMedusaSyncService
     private async Task<Dictionary<int, string>> LoadCategoryMapAsync()
     {
         var map = new Dictionary<int, string>();
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT odoo_categ_id, medusa_category_id FROM ngcp_odoo_medusa_category_sync";
         await using var r = await cmd.ExecuteReaderAsync();
@@ -916,33 +803,31 @@ public sealed class OdooMedusaSyncService
     // --- Hub row (ngcp_article_medusa_link) ----------------------------------
     // Only touched when the hub table and its odoo_product_tmpl_id column exist — both are created by
     // Program.cs's SQLite init, but this class must not crash on an older database.
-    private async Task<bool> HubAvailableAsync(SqliteConnection c)
+    private async Task<bool> HubAvailableAsync(SqlConnection c)
     {
         var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('ngcp_article_medusa_link') WHERE name IN ('odoo_product_tmpl_id','medusa_product_id')";
+        cmd.CommandText = "SELECT CASE WHEN COL_LENGTH('ngcp_article_medusa_link', 'odoo_product_tmpl_id') IS NOT NULL AND COL_LENGTH('ngcp_article_medusa_link', 'medusa_product_id') IS NOT NULL THEN 2 ELSE 0 END";
         return Convert.ToInt64(await cmd.ExecuteScalarAsync()) == 2;
     }
 
     private async Task<string?> HubMedusaIdAsync(int odooId)
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         if (!await HubAvailableAsync(c)) return null;
         var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT medusa_product_id FROM ngcp_article_medusa_link WHERE odoo_product_tmpl_id = $id AND medusa_product_id IS NOT NULL AND medusa_product_id <> '' LIMIT 1";
-        cmd.Parameters.AddWithValue("$id", odooId);
+        cmd.CommandText = "SELECT TOP 1 medusa_product_id FROM ngcp_article_medusa_link WHERE odoo_product_tmpl_id = @id AND medusa_product_id IS NOT NULL AND medusa_product_id <> ''";
+        cmd.Parameters.AddWithValue("@id", odooId);
         return (await cmd.ExecuteScalarAsync()) as string;
     }
 
     /// <summary>Writes the Medusa id into a hub row for this Odoo template that has none yet. Returns a warning when the hub row already points at a DIFFERENT Medusa product.</summary>
     private async Task<string?> WriteHubAsync(int odooId, string medusaId, string? singleVariantId)
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         if (!await HubAvailableAsync(c)) return null;
         var check = c.CreateCommand();
-        check.CommandText = "SELECT medusa_product_id FROM ngcp_article_medusa_link WHERE odoo_product_tmpl_id = $id";
-        check.Parameters.AddWithValue("$id", odooId);
+        check.CommandText = "SELECT medusa_product_id FROM ngcp_article_medusa_link WHERE odoo_product_tmpl_id = @id";
+        check.Parameters.AddWithValue("@id", odooId);
         var existing = new List<string?>();
         await using (var r = await check.ExecuteReaderAsync())
             while (await r.ReadAsync()) existing.Add(r.IsDBNull(0) ? null : r.GetString(0));
@@ -951,13 +836,13 @@ public sealed class OdooMedusaSyncService
         if (conflict is not null)
             return $"hub row for Odoo template {odooId} points at Medusa {conflict}, sync uses {medusaId} — left the hub row unchanged";
         var upd = c.CreateCommand();
-        upd.CommandText = @"UPDATE ngcp_article_medusa_link SET medusa_product_id = $m,
-                medusa_variant_id = COALESCE(medusa_variant_id, $v), updated_at = $u
-            WHERE odoo_product_tmpl_id = $id AND (medusa_product_id IS NULL OR medusa_product_id = '')";
-        upd.Parameters.AddWithValue("$m", medusaId);
-        upd.Parameters.AddWithValue("$v", (object?)singleVariantId ?? DBNull.Value);
-        upd.Parameters.AddWithValue("$u", Now());
-        upd.Parameters.AddWithValue("$id", odooId);
+        upd.CommandText = @"UPDATE ngcp_article_medusa_link SET medusa_product_id = @m,
+                medusa_variant_id = COALESCE(medusa_variant_id, @v), updated_at = @u
+            WHERE odoo_product_tmpl_id = @id AND (medusa_product_id IS NULL OR medusa_product_id = '')";
+        upd.Parameters.AddWithValue("@m", medusaId);
+        upd.Parameters.AddWithValue("@v", (object?)singleVariantId ?? DBNull.Value);
+        upd.Parameters.AddWithValue("@u", Now());
+        upd.Parameters.AddWithValue("@id", odooId);
         await upd.ExecuteNonQueryAsync();
         return null;
     }
@@ -1350,12 +1235,13 @@ public sealed class OdooMedusaSyncService
                 results[uid] = new { status = "rejected", code = "unknown_entity", detail = $"NGCP does not handle entity '{entity}' — remove it from the subscriber's entity filter in Odoo." };
                 continue;
             }
-            await ExecAsync(@"INSERT OR IGNORE INTO ngcp_outbox_inbox
+            await ExecAsync(@"INSERT INTO ngcp_outbox_inbox
                     (event_uid, seq, entity, entity_id, event_type, origin, company_id, occurred_at, received_at, odoo_database, batch_id, state, attempts, raw)
-                VALUES ($u, $seq, $e, $id, $t, $o, $c, $oc, $r, $db, $b, 'pending', 0, $raw)",
-                ("$u", uid), ("$seq", IntProp(e, "seq")), ("$e", entity), ("$id", entityId), ("$t", Prop(e, "type")), ("$o", Prop(e, "origin")),
-                ("$c", IntProp(e, "company_id") is var c && c > 0 ? c : null), ("$oc", Prop(e, "occurred_at")), ("$r", now), ("$db", database), ("$b", batchId),
-                ("$raw", e.GetRawText()));
+                SELECT @u, @seq, @e, @id, @t, @o, @c, @oc, @r, @db, @b, 'pending', 0, @raw
+                WHERE NOT EXISTS (SELECT 1 FROM ngcp_outbox_inbox WHERE event_uid = @u)",
+                ("@u", uid), ("@seq", IntProp(e, "seq")), ("@e", entity), ("@id", entityId), ("@t", Prop(e, "type")), ("@o", Prop(e, "origin")),
+                ("@c", IntProp(e, "company_id") is var c && c > 0 ? c : null), ("@oc", Prop(e, "occurred_at")), ("@r", now), ("@db", database), ("@b", batchId),
+                ("@raw", e.GetRawText()));
             results[uid] = new { status = "accepted", @ref = "inbox:" + uid };
             accepted++;
         }
@@ -1370,13 +1256,12 @@ public sealed class OdooMedusaSyncService
         var settings = await GetSettingsAsync();
         if (settings.CategoryIds.Count == 0) return 0;  // nothing can be synced yet; events wait in the inbox
         var rows = new List<(string Uid, string Entity, int EntityId, int Attempts)>();
-        await using (var c = new SqliteConnection(_sqlite))
+        await using (var c = await NgcpDb.OpenAsync(_sqlite))
         {
-            await c.OpenAsync();
             var cmd = c.CreateCommand();
             cmd.CommandText = @"SELECT event_uid, entity, entity_id, attempts FROM ngcp_outbox_inbox
-                WHERE state IN ('pending','failed') AND (next_at IS NULL OR next_at <= $now) ORDER BY seq, received_at LIMIT 500";
-            cmd.Parameters.AddWithValue("$now", Now());
+                WHERE state IN ('pending','failed') AND (next_at IS NULL OR next_at <= @now) ORDER BY seq, received_at OFFSET 0 ROWS FETCH NEXT 500 ROWS ONLY";
+            cmd.Parameters.AddWithValue("@now", Now());
             await using var r = await cmd.ExecuteReaderAsync();
             while (await r.ReadAsync()) rows.Add((r.GetString(0), r.GetString(1), (int)r.GetInt64(2), (int)r.GetInt64(3)));
         }
@@ -1417,17 +1302,17 @@ public sealed class OdooMedusaSyncService
 
             if (ok)
             {
-                await ExecAsync(@"UPDATE ngcp_outbox_inbox SET state='processed', attempts=attempts+1, next_at=NULL, processed_at=$n, run_id=$run,
-                        action=$a, medusa_product_id=$m, detail=$d WHERE event_uid=$u",
-                    ("$n", Now()), ("$run", result.Id), ("$a", action), ("$m", medusaId), ("$d", detail), ("$u", row.Uid));
+                await ExecAsync(@"UPDATE ngcp_outbox_inbox SET state='processed', attempts=attempts+1, next_at=NULL, processed_at=@n, run_id=@run,
+                        action=@a, medusa_product_id=@m, detail=@d WHERE event_uid=@u",
+                    ("@n", Now()), ("@run", result.Id), ("@a", action), ("@m", medusaId), ("@d", detail), ("@u", row.Uid));
             }
             else
             {
                 var attempts = row.Attempts + 1;
                 var giveUp = attempts >= InboxMaxAttempts;
                 var next = giveUp ? null : DateTime.UtcNow.AddMinutes(InboxBackoffMinutes[Math.Min(attempts - 1, InboxBackoffMinutes.Length - 1)]).ToString("o");
-                await ExecAsync(@"UPDATE ngcp_outbox_inbox SET state=$s, attempts=$at, next_at=$next, processed_at=$n, run_id=$run, action=$a, detail=$d WHERE event_uid=$u",
-                    ("$s", giveUp ? "gave_up" : "failed"), ("$at", attempts), ("$next", next), ("$n", Now()), ("$run", result.Id), ("$a", action), ("$d", detail), ("$u", row.Uid));
+                await ExecAsync(@"UPDATE ngcp_outbox_inbox SET state=@s, attempts=@at, next_at=@next, processed_at=@n, run_id=@run, action=@a, detail=@d WHERE event_uid=@u",
+                    ("@s", giveUp ? "gave_up" : "failed"), ("@at", attempts), ("@next", next), ("@n", Now()), ("@run", result.Id), ("@a", action), ("@d", detail), ("@u", row.Uid));
             }
         }
         return rows.Count;
@@ -1435,8 +1320,7 @@ public sealed class OdooMedusaSyncService
 
     public async Task<int> RequeueInboxAsync()
     {
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
         cmd.CommandText = "UPDATE ngcp_outbox_inbox SET state='pending', attempts=0, next_at=NULL WHERE state IN ('failed','gave_up')";
         var n = await cmd.ExecuteNonQueryAsync();
@@ -1448,16 +1332,15 @@ public sealed class OdooMedusaSyncService
     {
         var rows = new List<Dictionary<string, object?>>();
         var counts = new Dictionary<string, long>();
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cnt = c.CreateCommand();
-        cnt.CommandText = "SELECT state, COUNT(*) FROM ngcp_outbox_inbox GROUP BY state";
+        cnt.CommandText = "SELECT state, COUNT_BIG(*) FROM ngcp_outbox_inbox GROUP BY state";
         await using (var r = await cnt.ExecuteReaderAsync())
             while (await r.ReadAsync()) counts[r.GetString(0)] = r.GetInt64(1);
         var cmd = c.CreateCommand();
         cmd.CommandText = @"SELECT event_uid, seq, entity, entity_id, event_type, origin, occurred_at, received_at, odoo_database, state, attempts,
-                next_at, processed_at, run_id, action, medusa_product_id, detail FROM ngcp_outbox_inbox ORDER BY received_at DESC, seq DESC LIMIT $l";
-        cmd.Parameters.AddWithValue("$l", Math.Clamp(limit, 1, 500));
+                next_at, processed_at, run_id, action, medusa_product_id, detail FROM ngcp_outbox_inbox ORDER BY received_at DESC, seq DESC OFFSET 0 ROWS FETCH NEXT @l ROWS ONLY";
+        cmd.Parameters.AddWithValue("@l", Math.Clamp(limit, 1, 500));
         await using (var r = await cmd.ExecuteReaderAsync())
         {
             string? S(int i) => r.IsDBNull(i) ? null : r.GetValue(i)?.ToString();
@@ -1497,22 +1380,21 @@ public sealed class OdooMedusaSyncService
     {
         await ExecAsync(@"INSERT INTO ngcp_odoo_medusa_push_log
                 (received_at, remote_ip, odoo_database, outbox_row_ids, product_tmpl_ids, categ_ids, http_status, outcome, run_id, summary, results, error, duration_ms)
-            VALUES ($at, $ip, $db, $rows, $t, $c, $st, $o, NULL, NULL, $res, $err, $ms)",
-            ("$at", Now()), ("$ip", ip), ("$db", database), ("$rows", JsonSerializer.Serialize(uids)), ("$t", JsonSerializer.Serialize(tmplIds)),
-            ("$c", JsonSerializer.Serialize(categIds)), ("$st", status), ("$o", outcome),
-            ("$res", results is null ? null : JsonSerializer.Serialize(results)), ("$err", error), ("$ms", ms));
+            VALUES (@at, @ip, @db, @rows, @t, @c, @st, @o, NULL, NULL, @res, @err, @ms)",
+            ("@at", Now()), ("@ip", ip), ("@db", database), ("@rows", JsonSerializer.Serialize(uids)), ("@t", JsonSerializer.Serialize(tmplIds)),
+            ("@c", JsonSerializer.Serialize(categIds)), ("@st", status), ("@o", outcome),
+            ("@res", results is null ? null : JsonSerializer.Serialize(results)), ("@err", error), ("@ms", ms));
         await ExecAsync("DELETE FROM ngcp_odoo_medusa_push_log WHERE id <= (SELECT MAX(id) - 1000 FROM ngcp_odoo_medusa_push_log)");
     }
 
     public async Task<List<Dictionary<string, object?>>> ListPushLogAsync(int limit)
     {
         var rows = new List<Dictionary<string, object?>>();
-        await using var c = new SqliteConnection(_sqlite);
-        await c.OpenAsync();
+        await using var c = await NgcpDb.OpenAsync(_sqlite);
         var cmd = c.CreateCommand();
         cmd.CommandText = @"SELECT id, received_at, remote_ip, odoo_database, outbox_row_ids, product_tmpl_ids, categ_ids, http_status, outcome,
-                run_id, summary, results, error, duration_ms FROM ngcp_odoo_medusa_push_log ORDER BY id DESC LIMIT $l";
-        cmd.Parameters.AddWithValue("$l", Math.Clamp(limit, 1, 500));
+                run_id, summary, results, error, duration_ms FROM ngcp_odoo_medusa_push_log ORDER BY id DESC OFFSET 0 ROWS FETCH NEXT @l ROWS ONLY";
+        cmd.Parameters.AddWithValue("@l", Math.Clamp(limit, 1, 500));
         await using var r = await cmd.ExecuteReaderAsync();
         JsonNode? J(int i) => r.IsDBNull(i) ? null : JsonNode.Parse(r.GetString(i));
         while (await r.ReadAsync())
@@ -1631,7 +1513,7 @@ public sealed class OdooMedusaSyncService
                             }
                         }
                     }
-                    catch (Exception e) when (e is SyncUpstreamException or SqliteException or InvalidOperationException or KeyNotFoundException or FormatException)
+                    catch (Exception e) when (e is SyncUpstreamException or SqlException or InvalidOperationException or KeyNotFoundException or FormatException)
                     {
                         // One bad product must not stop the run; the cursor still moves, and the product stays
                         // in state 'error' with its old fingerprint, so the next full run retries it.
@@ -1647,8 +1529,8 @@ public sealed class OdooMedusaSyncService
 
             // --- Cursor only moves when the run worked --------------------------------
             if (!result.DryRun && result.Kind is "full" or "incremental" && newCursor is not null)
-                await ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET cursor=$c" + (result.Kind == "full" ? ", last_full_at=$u" : "") + ", updated_at=$u WHERE id=1",
-                    ("$c", newCursor), ("$u", Now()));
+                await ExecAsync("UPDATE ngcp_odoo_medusa_sync_settings SET [cursor]=@c" + (result.Kind == "full" ? ", last_full_at=@u" : "") + ", updated_at=@u WHERE id=1",
+                    ("@c", newCursor), ("@u", Now()));
         }
         catch (Exception e)
         {
@@ -2062,9 +1944,8 @@ public sealed class OdooMedusaSyncService
         if (!settings.MirrorCategories || result.DryRun) return (scope, map);
 
         var fingerprints = new Dictionary<int, string?>();
-        await using (var c = new SqliteConnection(_sqlite))
+        await using (var c = await NgcpDb.OpenAsync(_sqlite))
         {
-            await c.OpenAsync();
             var cmd = c.CreateCommand();
             cmd.CommandText = "SELECT odoo_categ_id, fingerprint FROM ngcp_odoo_medusa_category_sync";
             await using var r = await cmd.ExecuteReaderAsync();
@@ -2115,8 +1996,8 @@ public sealed class OdooMedusaSyncService
     }
 
     private Task SaveCategoryAsync(int odooId, string medusaId, string fp)
-        => ExecAsync(@"INSERT INTO ngcp_odoo_medusa_category_sync (odoo_categ_id, medusa_category_id, fingerprint, updated_at) VALUES ($o, $m, $f, $u)
-            ON CONFLICT(odoo_categ_id) DO UPDATE SET medusa_category_id=$m, fingerprint=$f, updated_at=$u", ("$o", odooId), ("$m", medusaId), ("$f", fp), ("$u", Now()));
+        => ExecAsync(@"UPDATE ngcp_odoo_medusa_category_sync SET medusa_category_id=@m, fingerprint=@f, updated_at=@u WHERE odoo_categ_id=@o;
+            IF @@ROWCOUNT = 0 INSERT INTO ngcp_odoo_medusa_category_sync (odoo_categ_id, medusa_category_id, fingerprint, updated_at) VALUES (@o, @m, @f, @u);", ("@o", odooId), ("@m", medusaId), ("@f", fp), ("@u", Now()));
 
     // --- Products ------------------------------------------------------------------
 

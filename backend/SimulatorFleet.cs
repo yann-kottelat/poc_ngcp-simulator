@@ -27,7 +27,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 
 public sealed partial class SimulatorFleetService
 {
@@ -62,11 +62,10 @@ public sealed partial class SimulatorFleetService
     private readonly SemaphoreSlim _writeLock = new(1, 1);   // serialises every NGCP write of this feature
     private readonly SemaphoreSlim _deliverLock = new(1, 1); // one outbox delivery at a time
 
-    public SimulatorFleetService(IHttpClientFactory http, string sqliteConnectionString, Func<Task<JsonObject?>> loadConnections, SyncCallLogger log)
+    public SimulatorFleetService(IHttpClientFactory http, string connectionString, Func<Task<JsonObject?>> loadConnections, SyncCallLogger log)
     {
         _http = http;
-        // Foreign keys are off by default in SQLite; the model relies on them (cascades, references).
-        _cs = sqliteConnectionString + ";Foreign Keys=True";
+        _cs = connectionString;   // SQL Server (2026-11-30; was SQLite). Foreign keys are always enforced there.
         _loadConnections = loadConnections;
         _log = log;
     }
@@ -77,245 +76,21 @@ public sealed partial class SimulatorFleetService
     private static string NewId() => Guid.NewGuid().ToString();
 
     // =========================================================================
-    // Schema — "UC-S-60 - Target Data Model.md" rev 2, in SQLite
+    // Schema — "UC-S-60 - Target Data Model.md" rev 2. Since 2026-11-30 the tables live in SQL Server and are
+    // created from Database/schema.sql (NgcpDb.EnsureSchemaAsync, at startup). Only the resource types are seeded here.
     // =========================================================================
 
     public async Task EnsureSchemaAsync()
     {
-        await using var c = new SqliteConnection(_cs);
-        await c.OpenAsync();
+        await using var c = await OpenAsync();
         await Exec(c, null, @"
--- §3.1 lounge (the shared minimum). company_id refers to NGCP's company table, out of scope here.
-CREATE TABLE IF NOT EXISTS ngcp_lounge (
-    id                TEXT PRIMARY KEY,
-    company_id        TEXT,
-    name              TEXT NOT NULL,
-    short_name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    time_zone         TEXT NOT NULL,
-    day_cutover_time  TEXT NOT NULL DEFAULT '00:00',
-    status            TEXT NOT NULL CHECK (status IN ('onboarding','open','closed')),
-    created_at        TEXT NOT NULL,
-    updated_at        TEXT NOT NULL
-);
--- §3.2 floors and rooms, defined in lounge onboarding. A room is on one floor of the same lounge.
-CREATE TABLE IF NOT EXISTS ngcp_lounge_floor (
-    id         TEXT PRIMARY KEY,
-    lounge_id  TEXT NOT NULL REFERENCES ngcp_lounge(id),
-    name       TEXT NOT NULL,
-    level      INTEGER,
-    active     INTEGER NOT NULL DEFAULT 1,
-    UNIQUE (lounge_id, name)
-);
-CREATE TABLE IF NOT EXISTS ngcp_lounge_room (
-    id           TEXT PRIMARY KEY,
-    lounge_id    TEXT NOT NULL REFERENCES ngcp_lounge(id),
-    floor_id     TEXT NOT NULL REFERENCES ngcp_lounge_floor(id),
-    name         TEXT NOT NULL,
-    resource_id  TEXT,             -- the Room resource when the room can be hired (not used by UC-S-60)
-    active       INTEGER NOT NULL DEFAULT 1,
-    UNIQUE (lounge_id, name)
-);
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_room_floor_same_lounge_ins BEFORE INSERT ON ngcp_lounge_room
-WHEN (SELECT lounge_id FROM ngcp_lounge_floor WHERE id = NEW.floor_id) IS NOT NEW.lounge_id
-BEGIN SELECT RAISE(ABORT, 'room: the floor belongs to another lounge'); END;
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_room_floor_same_lounge_upd BEFORE UPDATE OF floor_id, lounge_id ON ngcp_lounge_room
-WHEN (SELECT lounge_id FROM ngcp_lounge_floor WHERE id = NEW.floor_id) IS NOT NEW.lounge_id
-BEGIN SELECT RAISE(ABORT, 'room: the floor belongs to another lounge'); END;
-
--- §3.3 resource types and their defaults
-CREATE TABLE IF NOT EXISTS ngcp_resource_type (
-    code                            TEXT PRIMARY KEY,
-    label                           TEXT NOT NULL,
-    kind                            TEXT NOT NULL CHECK (kind IN ('fixture','staff')),
-    max_simultaneous_bookings       INTEGER,
-    transfer_time_override_seconds  INTEGER,
-    extension_table                 TEXT
-);
-INSERT OR IGNORE INTO ngcp_resource_type VALUES ('simulator', 'Simulator', 'fixture', 1, 0, 'ngcp_resource_simulator');
-INSERT OR IGNORE INTO ngcp_resource_type VALUES ('table', 'Table', 'fixture', NULL, 0, NULL);
-INSERT OR IGNORE INTO ngcp_resource_type VALUES ('coach', 'Coach', 'staff', 1, NULL, NULL);
-INSERT OR IGNORE INTO ngcp_resource_type VALUES ('room', 'Room', 'fixture', 1, 0, NULL);
-
--- §3.4 resource. Decision 1: no home lounge only while disabled (and bookable nowhere: triggers below).
--- Decision 5: enabled follows service_state.
-CREATE TABLE IF NOT EXISTS ngcp_resource (
-    id                              TEXT PRIMARY KEY,
-    type_code                       TEXT NOT NULL REFERENCES ngcp_resource_type(code),
-    kind                            TEXT NOT NULL CHECK (kind IN ('fixture','staff')),
-    name                            TEXT NOT NULL,
-    home_lounge_id                  TEXT REFERENCES ngcp_lounge(id),
-    max_simultaneous_bookings       INTEGER CHECK (max_simultaneous_bookings IS NULL OR max_simultaneous_bookings > 0),
-    transfer_time_override_seconds  INTEGER CHECK (transfer_time_override_seconds IS NULL OR transfer_time_override_seconds >= 0),
-    service_state                   TEXT NOT NULL CHECK (service_state IN ('maintenance','in_service')),
-    enabled                         INTEGER NOT NULL,
-    metadata                        TEXT NOT NULL DEFAULT '{}',
-    protected_metadata              TEXT NOT NULL DEFAULT '{}',
-    created_at                      TEXT NOT NULL,
-    updated_at                      TEXT NOT NULL,
-    created_by                      TEXT NOT NULL,
-    updated_by                      TEXT NOT NULL,
-    row_version                     INTEGER NOT NULL DEFAULT 1,
-    CHECK (enabled = (service_state = 'in_service')),
-    CHECK (home_lounge_id IS NOT NULL OR enabled = 0),
-    CHECK (kind <> 'staff' OR max_simultaneous_bookings = 1)
-);
-
--- §3.5 where a resource can be booked. The home lounge is always a row; a fixture has exactly that one row.
-CREATE TABLE IF NOT EXISTS ngcp_resource_lounge (
-    resource_id  TEXT NOT NULL REFERENCES ngcp_resource(id) ON DELETE CASCADE,
-    lounge_id    TEXT NOT NULL REFERENCES ngcp_lounge(id),
-    PRIMARY KEY (resource_id, lounge_id)
-);
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_resource_lounge_needs_home BEFORE INSERT ON ngcp_resource_lounge
-WHEN (SELECT home_lounge_id FROM ngcp_resource WHERE id = NEW.resource_id) IS NULL
-BEGIN SELECT RAISE(ABORT, 'resource_lounge: a resource without a home lounge is bookable nowhere'); END;
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_resource_lounge_fixture BEFORE INSERT ON ngcp_resource_lounge
-WHEN (SELECT kind FROM ngcp_resource WHERE id = NEW.resource_id) = 'fixture'
- AND (NEW.lounge_id IS NOT (SELECT home_lounge_id FROM ngcp_resource WHERE id = NEW.resource_id)
-      OR EXISTS (SELECT 1 FROM ngcp_resource_lounge WHERE resource_id = NEW.resource_id))
-BEGIN SELECT RAISE(ABORT, 'resource_lounge: a fixture is bookable in its home lounge only'); END;
-
--- §3.6 groups products count on. scope lounge / floor / room are kept by the platform; manual by hand.
-CREATE TABLE IF NOT EXISTS ngcp_resource_group (
-    id         TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    type_code  TEXT NOT NULL REFERENCES ngcp_resource_type(code),
-    scope      TEXT NOT NULL CHECK (scope IN ('lounge','floor','room','manual')),
-    lounge_id  TEXT REFERENCES ngcp_lounge(id),
-    floor_id   TEXT REFERENCES ngcp_lounge_floor(id),
-    room_id    TEXT REFERENCES ngcp_lounge_room(id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_ngcp_resource_group_scope ON ngcp_resource_group
-    (type_code, scope, IFNULL(lounge_id,''), IFNULL(floor_id,''), IFNULL(room_id,'')) WHERE scope <> 'manual';
-CREATE TABLE IF NOT EXISTS ngcp_resource_group_member (
-    resource_group_id  TEXT NOT NULL REFERENCES ngcp_resource_group(id) ON DELETE CASCADE,
-    resource_id        TEXT NOT NULL REFERENCES ngcp_resource(id) ON DELETE CASCADE,
-    PRIMARY KEY (resource_group_id, resource_id)
-);
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_group_member_needs_home BEFORE INSERT ON ngcp_resource_group_member
-WHEN (SELECT home_lounge_id FROM ngcp_resource WHERE id = NEW.resource_id) IS NULL
-BEGIN SELECT RAISE(ABORT, 'resource_group_member: a resource without a home lounge is in no group'); END;
-
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_resource_home_cleared BEFORE UPDATE OF home_lounge_id ON ngcp_resource
-WHEN NEW.home_lounge_id IS NULL AND (EXISTS (SELECT 1 FROM ngcp_resource_lounge WHERE resource_id = NEW.id)
-                                  OR EXISTS (SELECT 1 FROM ngcp_resource_group_member WHERE resource_id = NEW.id))
-BEGIN SELECT RAISE(ABORT, 'resource: remove its memberships before clearing its home lounge'); END;
-
--- §3.7 maintenance history
-CREATE TABLE IF NOT EXISTS ngcp_resource_state_change (
-    id           TEXT PRIMARY KEY,
-    resource_id  TEXT NOT NULL REFERENCES ngcp_resource(id) ON DELETE CASCADE,
-    from_state   TEXT,
-    to_state     TEXT NOT NULL,
-    reason       TEXT,
-    changed_at   TEXT NOT NULL,
-    changed_by   TEXT NOT NULL
-);
-
--- §3.9 lookups
-CREATE TABLE IF NOT EXISTS ngcp_simulator_colour (
-    id              TEXT PRIMARY KEY,
-    name            TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    sticker_colour  TEXT,
-    ral_code        TEXT,
-    active          INTEGER NOT NULL DEFAULT 1
-);
--- Odoo spellings that point to a colour after a rename or a merge (colours are free text in Odoo): a re-import
--- does not add them back, and step 5 recognises them (2026-11-19).
-CREATE TABLE IF NOT EXISTS ngcp_simulator_colour_alias (
-    alias      TEXT PRIMARY KEY COLLATE NOCASE,
-    colour_id  TEXT NOT NULL REFERENCES ngcp_simulator_colour(id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS ngcp_motion_platform_model (
-    id      TEXT PRIMARY KEY,
-    name    TEXT NOT NULL UNIQUE,
-    active  INTEGER NOT NULL DEFAULT 1
-);
-
--- §3.8 the Simulator extension. home_lounge_id is repeated from ngcp_resource (kept equal by a trigger) so that
--- 'room in the home lounge' and 'number unique per home lounge' are enforced by the database (model D-1 note).
-CREATE TABLE IF NOT EXISTS ngcp_resource_simulator (
-    resource_id               TEXT PRIMARY KEY REFERENCES ngcp_resource(id) ON DELETE CASCADE,
-    home_lounge_id            TEXT REFERENCES ngcp_lounge(id),
-    serial_number             TEXT NOT NULL UNIQUE,
-    room_id                   TEXT REFERENCES ngcp_lounge_room(id),
-    number                    INTEGER CHECK (number IS NULL OR number BETWEEN 1 AND 999),
-    colour_id                 TEXT REFERENCES ngcp_simulator_colour(id),
-    motion_platform_model_id  TEXT REFERENCES ngcp_motion_platform_model(id),
-    os_version                TEXT,
-    spectator_mode            INTEGER,
-    number_of_screens         INTEGER,
-    screens_model             TEXT,
-    screen_total_resolution   TEXT,
-    vr_headset                INTEGER,
-    vr_headset_model          TEXT,
-    vr_headset_resolution     TEXT,
-    graphic_card              TEXT,
-    processor                 TEXT,
-    ram_gb                    REAL,
-    storage_gb                REAL,
-    steering_wheel            TEXT,
-    odoo_sync_state           TEXT NOT NULL CHECK (odoo_sync_state IN ('pending','saved')),
-    CHECK (home_lounge_id IS NOT NULL OR (room_id IS NULL AND number IS NULL))
-);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_ngcp_resource_simulator_number ON ngcp_resource_simulator (home_lounge_id, number)
-    WHERE home_lounge_id IS NOT NULL AND number IS NOT NULL;
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_sim_home_ins BEFORE INSERT ON ngcp_resource_simulator
-WHEN NEW.home_lounge_id IS NOT (SELECT home_lounge_id FROM ngcp_resource WHERE id = NEW.resource_id)
-  OR (NEW.room_id IS NOT NULL AND (SELECT lounge_id FROM ngcp_lounge_room WHERE id = NEW.room_id) IS NOT NEW.home_lounge_id)
-BEGIN SELECT RAISE(ABORT, 'resource_simulator: home lounge must match the resource, and the room must be in it'); END;
-CREATE TRIGGER IF NOT EXISTS trg_ngcp_sim_home_upd BEFORE UPDATE OF home_lounge_id, room_id ON ngcp_resource_simulator
-WHEN NEW.home_lounge_id IS NOT (SELECT home_lounge_id FROM ngcp_resource WHERE id = NEW.resource_id)
-  OR (NEW.room_id IS NOT NULL AND (SELECT lounge_id FROM ngcp_lounge_room WHERE id = NEW.room_id) IS NOT NEW.home_lounge_id)
-BEGIN SELECT RAISE(ABORT, 'resource_simulator: home lounge must match the resource, and the room must be in it'); END;
-
--- §3.10 operational data
-CREATE TABLE IF NOT EXISTS ngcp_simulator_content_sync (
-    resource_id              TEXT PRIMARY KEY REFERENCES ngcp_resource_simulator(resource_id) ON DELETE CASCADE,
-    status                   TEXT NOT NULL,
-    started_at               TEXT,
-    completed_at             TEXT,
-    available_disk_space_gb  REAL,
-    reported_at              TEXT NOT NULL
-);
-
--- §3.11 ids in other systems. external_label is a display convenience (e.g. the Odoo contact's name).
-CREATE TABLE IF NOT EXISTS ngcp_external_link (
-    id              TEXT PRIMARY KEY,
-    entity_type     TEXT NOT NULL,
-    entity_id       TEXT NOT NULL,
-    system          TEXT NOT NULL,
-    role            TEXT NOT NULL,
-    external_model  TEXT NOT NULL,
-    external_id     TEXT NOT NULL,
-    external_scope  TEXT,
-    external_label  TEXT,
-    created_at      TEXT NOT NULL,
-    UNIQUE (entity_type, entity_id, system, role)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_ngcp_external_link_target ON ngcp_external_link
-    (system, IFNULL(external_scope,''), external_model, external_id, role);
-
--- §3.12 writes to other systems, written in the same transaction as the change. 'values' is a SQL keyword, so
--- the target state is in target_state. 'superseded' = a newer pending row for the same target replaced it.
-CREATE TABLE IF NOT EXISTS ngcp_integration_outbox (
-    id               TEXT PRIMARY KEY,
-    entity_type      TEXT NOT NULL,
-    entity_id        TEXT NOT NULL,
-    system           TEXT NOT NULL,
-    target           TEXT NOT NULL,
-    target_state     TEXT NOT NULL,
-    reason           TEXT,
-    state            TEXT NOT NULL CHECK (state IN ('pending','done','failed','superseded')),
-    attempts         INTEGER NOT NULL DEFAULT 0,
-    last_error       TEXT,
-    next_attempt_at  TEXT NOT NULL,
-    last_attempt_at  TEXT,
-    created_at       TEXT NOT NULL,
-    done_at          TEXT
-);
-CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integration_outbox (state, next_attempt_at);
-");
+INSERT INTO ngcp_resource_type (code, label, kind, max_simultaneous_bookings, transfer_time_override_seconds, extension_table)
+SELECT v.code, v.label, v.kind, v.msb, v.tto, v.ext
+FROM (VALUES (N'simulator', N'Simulator', N'fixture', CAST(1 AS BIGINT), CAST(0 AS BIGINT), N'ngcp_resource_simulator'),
+             (N'table',     N'Table',     N'fixture', NULL, 0, NULL),
+             (N'coach',     N'Coach',     N'staff',   1, NULL, NULL),
+             (N'room',      N'Room',      N'fixture', 1, 0, NULL)) AS v(code, label, kind, msb, tto, ext)
+WHERE NOT EXISTS (SELECT 1 FROM ngcp_resource_type t WHERE t.code = v.code)");
     }
 
     // Lounges linked to an Odoo contact before the cross-reference existed (or whose write was never queued): queue
@@ -328,7 +103,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
             SELECT x.entity_id AS lounge_id, x.external_id AS partner_id FROM ngcp_external_link x
             WHERE x.entity_type = 'lounge' AND x.system = 'odoo' AND x.role = 'product_location'
               AND NOT EXISTS (SELECT 1 FROM ngcp_integration_outbox o WHERE o.entity_type = 'lounge' AND o.entity_id = x.entity_id
-                              AND o.target = 'res.partner:' || x.external_id AND o.state IN ('pending','done','failed'))");
+                              AND o.target = N'res.partner:' + x.external_id AND o.state IN ('pending','done','failed'))");
         foreach (var m in missing)
             await EnqueueLoungeRefAsync(c, tx, S(m["lounge_id"])!, S(m["partner_id"])!, set: true, "cross-reference back-filled (lounge linked before it existed)");
         tx.Commit();
@@ -336,17 +111,15 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
     }
 
     // =========================================================================
-    // Small SQLite helpers
+    // Small database helpers (SQL Server since 2026-11-30)
     // =========================================================================
 
-    private async Task<SqliteConnection> OpenAsync()
+    private async Task<SqlConnection> OpenAsync()
     {
-        var c = new SqliteConnection(_cs);
-        await c.OpenAsync();
-        return c;
+        return await NgcpDb.OpenAsync(_cs);
     }
 
-    private static SqliteCommand Cmd(SqliteConnection c, SqliteTransaction? tx, string sql, (string Name, object? Value)[] p)
+    private static SqlCommand Cmd(SqlConnection c, SqlTransaction? tx, string sql, (string Name, object? Value)[] p)
     {
         var cmd = c.CreateCommand();
         cmd.Transaction = tx;
@@ -355,20 +128,20 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
         return cmd;
     }
 
-    private static async Task<int> Exec(SqliteConnection c, SqliteTransaction? tx, string sql, params (string, object?)[] p)
+    private static async Task<int> Exec(SqlConnection c, SqlTransaction? tx, string sql, params (string, object?)[] p)
     {
         using var cmd = Cmd(c, tx, sql, p);
         return await cmd.ExecuteNonQueryAsync();
     }
 
-    private static async Task<object?> Scalar(SqliteConnection c, SqliteTransaction? tx, string sql, params (string, object?)[] p)
+    private static async Task<object?> Scalar(SqlConnection c, SqlTransaction? tx, string sql, params (string, object?)[] p)
     {
         using var cmd = Cmd(c, tx, sql, p);
         var v = await cmd.ExecuteScalarAsync();
         return v is DBNull ? null : v;
     }
 
-    private static async Task<List<JsonObject>> Query(SqliteConnection c, SqliteTransaction? tx, string sql, params (string, object?)[] p)
+    private static async Task<List<JsonObject>> Query(SqlConnection c, SqlTransaction? tx, string sql, params (string, object?)[] p)
     {
         using var cmd = Cmd(c, tx, sql, p);
         using var r = await cmd.ExecuteReaderAsync();
@@ -377,10 +150,10 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
         return list;
     }
 
-    private static async Task<JsonObject?> One(SqliteConnection c, SqliteTransaction? tx, string sql, params (string, object?)[] p)
+    private static async Task<JsonObject?> One(SqlConnection c, SqlTransaction? tx, string sql, params (string, object?)[] p)
         => (await Query(c, tx, sql, p)).FirstOrDefault();
 
-    private static JsonObject RowToJson(SqliteDataReader r)
+    private static JsonObject RowToJson(SqlDataReader r)
     {
         var o = new JsonObject();
         for (var i = 0; i < r.FieldCount; i++)
@@ -388,6 +161,10 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
             o[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i) switch
             {
                 long l => JsonValue.Create(l),
+                int n => JsonValue.Create((long)n),      // SQL Server: COUNT, literals and CASE results are INT
+                short n => JsonValue.Create((long)n),
+                byte n => JsonValue.Create((long)n),
+                bool f => JsonValue.Create(f ? 1L : 0L),
                 double d => JsonValue.Create(d),
                 string s => JsonValue.Create(s),
                 var v => JsonValue.Create(v.ToString()),
@@ -400,7 +177,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
     private static long? L(JsonNode? n) => n is JsonValue v && v.TryGetValue<long>(out var l) ? l : null;
     private static long? L(object? o) => o switch { null => null, long l => l, int i => i, JsonNode n => L(n), _ => Convert.ToInt64(o) };
 
-    private static string Friendly(Exception e) => e is SqliteException se ? se.Message.Replace("SQLite Error 19: ", "").Trim('\'', '.', ' ') : e.Message;
+    private static string Friendly(Exception e) => e is SqlException se ? se.Message.Trim('\'', '.', ' ') : e.Message;
 
     // =========================================================================
     // Odoo client (stored credentials)
@@ -546,33 +323,34 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
 
     // Recompute ONE resource's lounge membership and automatic group memberships. Called in the same transaction
     // as any change to its home lounge or room, or to its lounge's floors/rooms/groups.
-    private static async Task SyncMembershipsAsync(SqliteConnection c, SqliteTransaction tx, string resourceId)
+    private static async Task SyncMembershipsAsync(SqlConnection c, SqlTransaction tx, string resourceId)
     {
-        await Exec(c, tx, @"DELETE FROM ngcp_resource_group_member WHERE resource_id = $r
-                            AND resource_group_id IN (SELECT id FROM ngcp_resource_group WHERE scope <> 'manual')", ("$r", resourceId));
-        await Exec(c, tx, "DELETE FROM ngcp_resource_lounge WHERE resource_id = $r", ("$r", resourceId));
+        await Exec(c, tx, @"DELETE FROM ngcp_resource_group_member WHERE resource_id = @r
+                            AND resource_group_id IN (SELECT id FROM ngcp_resource_group WHERE scope <> 'manual')", ("@r", resourceId));
+        await Exec(c, tx, "DELETE FROM ngcp_resource_lounge WHERE resource_id = @r", ("@r", resourceId));
 
         var res = await One(c, tx, @"SELECT r.home_lounge_id, r.type_code, s.room_id, rm.floor_id
                                      FROM ngcp_resource r
                                      LEFT JOIN ngcp_resource_simulator s ON s.resource_id = r.id
                                      LEFT JOIN ngcp_lounge_room rm ON rm.id = s.room_id
-                                     WHERE r.id = $r", ("$r", resourceId));
+                                     WHERE r.id = @r", ("@r", resourceId));
         var home = S(res?["home_lounge_id"]);
         if (home is null) return;   // decision 1: no home lounge → bookable nowhere, in no group
 
-        await Exec(c, tx, "INSERT INTO ngcp_resource_lounge (resource_id, lounge_id) VALUES ($r, $l)", ("$r", resourceId), ("$l", home));
-        await Exec(c, tx, @"INSERT OR IGNORE INTO ngcp_resource_group_member (resource_group_id, resource_id)
-                            SELECT g.id, $r FROM ngcp_resource_group g
-                            WHERE g.type_code = $t AND (
-                                  (g.scope = 'lounge' AND g.lounge_id = $l)
-                               OR (g.scope = 'floor'  AND g.floor_id = $f)
-                               OR (g.scope = 'room'   AND g.room_id  = $rm))",
-            ("$r", resourceId), ("$t", S(res!["type_code"])), ("$l", home), ("$f", S(res["floor_id"])), ("$rm", S(res["room_id"])));
+        await Exec(c, tx, "INSERT INTO ngcp_resource_lounge (resource_id, lounge_id) VALUES (@r, @l)", ("@r", resourceId), ("@l", home));
+        await Exec(c, tx, @"INSERT INTO ngcp_resource_group_member (resource_group_id, resource_id)
+                            SELECT g.id, @r FROM ngcp_resource_group g
+                            WHERE g.type_code = @t AND (
+                                  (g.scope = 'lounge' AND g.lounge_id = @l)
+                               OR (g.scope = 'floor'  AND g.floor_id = @f)
+                               OR (g.scope = 'room'   AND g.room_id  = @rm))
+                              AND NOT EXISTS (SELECT 1 FROM ngcp_resource_group_member m WHERE m.resource_group_id = g.id AND m.resource_id = @r)",
+            ("@r", resourceId), ("@t", S(res!["type_code"])), ("@l", home), ("@f", S(res["floor_id"])), ("@rm", S(res["room_id"])));
     }
 
-    private static async Task ResyncLoungeAsync(SqliteConnection c, SqliteTransaction tx, string loungeId)
+    private static async Task ResyncLoungeAsync(SqlConnection c, SqlTransaction tx, string loungeId)
     {
-        var ids = await Query(c, tx, "SELECT id FROM ngcp_resource WHERE home_lounge_id = $l", ("$l", loungeId));
+        var ids = await Query(c, tx, "SELECT id FROM ngcp_resource WHERE home_lounge_id = @l", ("@l", loungeId));
         foreach (var row in ids) await SyncMembershipsAsync(c, tx, S(row["id"])!);
     }
 
@@ -582,7 +360,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
 
     // The target state of a simulator in Odoo: platform reference, internal reference, lounge (if set and linked
     // to an Odoo contact) and colour (if set).
-    private static async Task<(string Target, JsonObject Values, List<string> Notes)?> TargetStateAsync(SqliteConnection c, SqliteTransaction? tx, string resourceId)
+    private static async Task<(string Target, JsonObject Values, List<string> Notes)?> TargetStateAsync(SqlConnection c, SqlTransaction? tx, string resourceId)
     {
         var row = await One(c, tx, @"
             SELECT r.id, r.name, r.home_lounge_id, col.name AS colour,
@@ -593,7 +371,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
             LEFT JOIN ngcp_simulator_colour col ON col.id = s.colour_id
             LEFT JOIN ngcp_external_link lot ON lot.entity_type = 'resource' AND lot.entity_id = r.id AND lot.system = 'odoo' AND lot.role = 'inventory_item'
             LEFT JOIN ngcp_external_link pl  ON pl.entity_type = 'lounge' AND pl.entity_id = r.home_lounge_id AND pl.system = 'odoo' AND pl.role = 'product_location'
-            WHERE r.id = $r", ("$r", resourceId));
+            WHERE r.id = @r", ("@r", resourceId));
         if (row is null || S(row["lot_id"]) is null) return null;
         var notes = new List<string>();
         var values = new JsonObject
@@ -612,33 +390,33 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
 
     // Queue a target state for one Odoo record ("model:id"). Older pending rows for the same target are superseded
     // (only the newest is sent) — so "clear on delete" followed by "set by a new lounge" ends in the right state.
-    private static async Task<string> EnqueueRawAsync(SqliteConnection c, SqliteTransaction tx, string entityType, string entityId,
+    private static async Task<string> EnqueueRawAsync(SqlConnection c, SqlTransaction tx, string entityType, string entityId,
         string target, JsonObject values, string reason)
     {
         var now = Now();
-        await Exec(c, tx, "UPDATE ngcp_integration_outbox SET state = 'superseded' WHERE target = $t AND state = 'pending'", ("$t", target));
+        await Exec(c, tx, "UPDATE ngcp_integration_outbox SET state = 'superseded' WHERE target = @t AND state = 'pending'", ("@t", target));
         var id = NewId();
         await Exec(c, tx, @"INSERT INTO ngcp_integration_outbox
                 (id, entity_type, entity_id, system, target, target_state, reason, state, attempts, next_attempt_at, created_at)
-                VALUES ($id, $et, $e, 'odoo', $t, $v, $why, 'pending', 0, $now, $now)",
-            ("$id", id), ("$et", entityType), ("$e", entityId), ("$t", target), ("$v", values.ToJsonString()), ("$why", reason), ("$now", now));
+                VALUES (@id, @et, @e, 'odoo', @t, @v, @why, 'pending', 0, @now, @now)",
+            ("@id", id), ("@et", entityType), ("@e", entityId), ("@t", target), ("@v", values.ToJsonString()), ("@why", reason), ("@now", now));
         return id;
     }
 
     // A simulator's target state in Odoo (stock.lot).
-    private static async Task<string?> EnqueueAsync(SqliteConnection c, SqliteTransaction tx, string resourceId, string reason)
+    private static async Task<string?> EnqueueAsync(SqlConnection c, SqlTransaction tx, string resourceId, string reason)
     {
         var t = await TargetStateAsync(c, tx, resourceId);
         if (t is null) return null;
         var id = await EnqueueRawAsync(c, tx, "resource", resourceId, t.Value.Target, t.Value.Values, reason);
-        await Exec(c, tx, "UPDATE ngcp_resource_simulator SET odoo_sync_state = 'pending' WHERE resource_id = $r", ("$r", resourceId));
+        await Exec(c, tx, "UPDATE ngcp_resource_simulator SET odoo_sync_state = 'pending' WHERE resource_id = @r", ("@r", resourceId));
         return id;
     }
 
     // A lounge's cross-reference in Odoo (2026-11-19, Yann: "Create as well a cross-reference in Odoo to register the
     // NGCP uuid. If I delete a lounge in NGCP, its record in Odoo needs to be cleared as well"): the linked contact's
     // x_platform_reference holds the lounge's uuid, or is cleared (false) when the link goes or the lounge is deleted.
-    private static Task<string> EnqueueLoungeRefAsync(SqliteConnection c, SqliteTransaction tx, string loungeId, string partnerId, bool set, string reason)
+    private static Task<string> EnqueueLoungeRefAsync(SqlConnection c, SqlTransaction tx, string loungeId, string partnerId, bool set, string reason)
         => EnqueueRawAsync(c, tx, "lounge", loungeId, $"res.partner:{partnerId}",
             new JsonObject { [PlatformRefField] = set ? JsonValue.Create(loungeId) : JsonValue.Create(false) }, reason);
 
@@ -662,7 +440,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
         try
         {
             await using var c = await OpenAsync();
-            var row = await One(c, null, "SELECT * FROM ngcp_integration_outbox WHERE id = $id", ("$id", outboxId));
+            var row = await One(c, null, "SELECT * FROM ngcp_integration_outbox WHERE id = @id", ("@id", outboxId));
             if (row is null) return new DeliveryOutcome(Part(false, "outbox row no longer exists"), null);
             if (S(row["state"]) != "pending") return new DeliveryOutcome(Part(S(row["state"]) == "done", $"already {S(row["state"])}"), null);
             if (!force && DateTime.Parse(S(row["next_attempt_at"])!).ToUniversalTime() > DateTime.UtcNow) return new DeliveryOutcome(Part(false, "not due yet", pending: true), null);
@@ -697,14 +475,14 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
                 else foreach (var (k, v) in values) if (!SameOdooValue(back[k], v)) mismatch.Add(k);
                 if (mismatch.Count > 0) throw new SyncUpstreamException($"Odoo did not confirm the save — {string.Join(", ", mismatch)} differ after the write.");
 
-                await Exec(c, null, @"UPDATE ngcp_integration_outbox SET state = 'done', attempts = $a, last_error = NULL,
-                                      last_attempt_at = $now, done_at = $now WHERE id = $id", ("$a", attempts), ("$now", now), ("$id", outboxId));
+                await Exec(c, null, @"UPDATE ngcp_integration_outbox SET state = 'done', attempts = @a, last_error = NULL,
+                                      last_attempt_at = @now, done_at = @now WHERE id = @id", ("@a", attempts), ("@now", now), ("@id", outboxId));
                 string detail;
                 if (entityType == "resource")
                 {
                     await Exec(c, null, @"UPDATE ngcp_resource_simulator SET odoo_sync_state = 'saved'
-                                          WHERE resource_id = $r AND NOT EXISTS (SELECT 1 FROM ngcp_integration_outbox
-                                                WHERE entity_id = $r AND state = 'pending')", ("$r", entityId));
+                                          WHERE resource_id = @r AND NOT EXISTS (SELECT 1 FROM ngcp_integration_outbox
+                                                WHERE entity_id = @r AND state = 'pending')", ("@r", entityId));
                     var parts = new List<string> { $"platform reference {Str(values[PlatformRefField])}", $"internal reference \"{Str(values[InternalRefField])}\"" };
                     parts.Add(values.ContainsKey(LoungeField) ? "the lounge" : "Product Location left as it was");
                     parts.Add(values.ContainsKey(ColourField) ? $"colour \"{Str(values[ColourField])}\"" : "colour left as it was");
@@ -719,9 +497,9 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
             catch (Exception e)
             {
                 var wait = TimeSpan.FromSeconds(Math.Min(30 * Math.Pow(2, attempts - 1), 600));
-                await Exec(c, null, @"UPDATE ngcp_integration_outbox SET attempts = $a, last_error = $e, last_attempt_at = $now,
-                                      next_attempt_at = $next WHERE id = $id",
-                    ("$a", attempts), ("$e", e.Message), ("$now", now), ("$next", DateTime.UtcNow.Add(wait).ToString("o")), ("$id", outboxId));
+                await Exec(c, null, @"UPDATE ngcp_integration_outbox SET attempts = @a, last_error = @e, last_attempt_at = @now,
+                                      next_attempt_at = @next WHERE id = @id",
+                    ("@a", attempts), ("@e", e.Message), ("@now", now), ("@next", DateTime.UtcNow.Add(wait).ToString("o")), ("@id", outboxId));
                 Console.WriteLine($"[UC-S-60] outbox {outboxId} ({target}) attempt {attempts} failed: {e.Message}");
                 return new DeliveryOutcome(Part(false, $"Not saved yet: {e.Message} Nothing in NGCP is undone; the Odoo write is tried again (next in {wait.TotalSeconds:0} s, backing off to 10 min) until it is done.", pending: true), null);
             }
@@ -774,8 +552,8 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
             {
                 List<JsonObject> due;
                 await using (var c = await OpenAsync())
-                    due = await Query(c, null, "SELECT id FROM ngcp_integration_outbox WHERE state = 'pending' AND next_attempt_at <= $now ORDER BY created_at",
-                        ("$now", Now()));
+                    due = await Query(c, null, "SELECT id FROM ngcp_integration_outbox WHERE state = 'pending' AND next_attempt_at <= @now ORDER BY created_at",
+                        ("@now", Now()));
                 foreach (var row in due) await DeliverAsync(S(row["id"])!, force: false);
             }
             catch (Exception e) { Console.WriteLine($"[UC-S-60] outbox worker error: {e.Message}"); }
@@ -787,7 +565,7 @@ CREATE INDEX IF NOT EXISTS ix_ngcp_integration_outbox_pending ON ngcp_integratio
     {
         string? id;
         await using (var c = await OpenAsync())
-            id = await Scalar(c, null, "SELECT id FROM ngcp_integration_outbox WHERE entity_id = $r AND state = 'pending' ORDER BY created_at DESC LIMIT 1", ("$r", resourceId)) as string;
+            id = await Scalar(c, null, "SELECT TOP 1 id FROM ngcp_integration_outbox WHERE entity_id = @r AND state = 'pending' ORDER BY created_at DESC", ("@r", resourceId)) as string;
         return id is null ? new DeliveryOutcome(Part(true, "nothing pending"), null) : await DeliverAsync(id, force: true);
     }
 }

@@ -1,4 +1,4 @@
--- NGCP structure simulator — SQL Server schema (converted from backend/ngcp-store.sqlite3, 2026-11-30)
+-- NGCP structure simulator — SQL Server schema (converted from the former backend/ngcp-store.sqlite3, 2026-11-30)
 --
 -- One-to-one with the SQLite schema the simulator creates at startup (Program.cs, OdooMedusaProductSync.cs,
 -- SimulatorFleet.cs): same tables, same column names, same keys, same rules. Differences forced by SQL Server:
@@ -11,7 +11,8 @@
 --   * Indexes on IFNULL(...) expressions -> PERSISTED computed columns (*_key) + index on them.
 --   * BEFORE triggers with RAISE(ABORT) -> AFTER triggers with THROW (the statement is rolled back either way).
 --     The error texts are the SQLite ones, so the app's error handling can keep matching them.
--- Run on an EMPTY database. The migration tool (Program.cs next to this file) runs it for you.
+-- Used by the simulator at startup (Database/NgcpDb.cs, on an empty database) and by tools/sqlserver-migration.
+-- Keep NgcpDb.EnsureSchemaAsync's "upgrades" section in step when a column is added here.
 
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
@@ -84,6 +85,7 @@ CREATE TABLE [ngcp_currency_reference] (
 );
 
 CREATE TABLE [ngcp_language] (
+    [row_order]        BIGINT IDENTITY(1,1) NOT NULL,   -- SQLite listed languages in insertion order (rowid)
     [id]               NVARCHAR(150) COLLATE Latin1_General_100_CS_AS NOT NULL PRIMARY KEY,
     [name]             NVARCHAR(MAX) COLLATE Latin1_General_100_CS_AS NOT NULL,
     [enabled]          BIGINT NOT NULL DEFAULT 0,

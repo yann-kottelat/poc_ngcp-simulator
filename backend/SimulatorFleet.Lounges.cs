@@ -8,7 +8,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 
 public sealed partial class SimulatorFleetService
 {
@@ -65,30 +65,30 @@ public sealed partial class SimulatorFleetService
         await using var c = await OpenAsync();
         var lounges = await Query(c, null, @"
             SELECT l.*, pl.external_id AS odoo_partner_id, pl.external_label AS odoo_partner_name,
-                   (SELECT COUNT(*) FROM ngcp_resource r WHERE r.home_lounge_id = l.id) AS simulators,
+                   (SELECT COUNT_BIG(*) FROM ngcp_resource r WHERE r.home_lounge_id = l.id) AS simulators,
                    o.state AS odoo_ref_state, o.attempts AS odoo_ref_attempts, o.last_error AS odoo_ref_error, o.target AS odoo_ref_target
             FROM ngcp_lounge l
             LEFT JOIN ngcp_external_link pl ON pl.entity_type = 'lounge' AND pl.entity_id = l.id AND pl.system = 'odoo' AND pl.role = 'product_location'
-            LEFT JOIN ngcp_integration_outbox o ON o.id = (SELECT o2.id FROM ngcp_integration_outbox o2
+            LEFT JOIN ngcp_integration_outbox o ON o.id = (SELECT TOP 1 o2.id FROM ngcp_integration_outbox o2
                      WHERE o2.entity_type = 'lounge' AND o2.entity_id = l.id AND o2.state IN ('pending','done','failed')
-                       AND o2.target = 'res.partner:' || pl.external_id
-                     ORDER BY o2.created_at DESC LIMIT 1)
+                       AND o2.target = N'res.partner:' + pl.external_id
+                     ORDER BY o2.created_at DESC)
             ORDER BY l.name");
         var floors = await Query(c, null, @"
             SELECT f.*, g.id AS group_id,
-                   (SELECT COUNT(*) FROM ngcp_resource_simulator s JOIN ngcp_lounge_room rm ON rm.id = s.room_id WHERE rm.floor_id = f.id) AS simulators
+                   (SELECT COUNT_BIG(*) FROM ngcp_resource_simulator s JOIN ngcp_lounge_room rm ON rm.id = s.room_id WHERE rm.floor_id = f.id) AS simulators
             FROM ngcp_lounge_floor f
             LEFT JOIN ngcp_resource_group g ON g.scope = 'floor' AND g.floor_id = f.id
             ORDER BY f.level, f.name");
         var rooms = await Query(c, null, @"
             SELECT rm.*, f.name AS floor_name, g.id AS group_id,
-                   (SELECT COUNT(*) FROM ngcp_resource_simulator s WHERE s.room_id = rm.id) AS simulators
+                   (SELECT COUNT_BIG(*) FROM ngcp_resource_simulator s WHERE s.room_id = rm.id) AS simulators
             FROM ngcp_lounge_room rm
             JOIN ngcp_lounge_floor f ON f.id = rm.floor_id
             LEFT JOIN ngcp_resource_group g ON g.scope = 'room' AND g.room_id = rm.id
             ORDER BY f.level, rm.name");
         var groups = await Query(c, null, @"
-            SELECT g.id, g.name, g.scope, g.lounge_id, (SELECT COUNT(*) FROM ngcp_resource_group_member m WHERE m.resource_group_id = g.id) AS members
+            SELECT g.id, g.name, g.scope, g.lounge_id, (SELECT COUNT_BIG(*) FROM ngcp_resource_group_member m WHERE m.resource_group_id = g.id) AS members
             FROM ngcp_resource_group g ORDER BY g.name");
         // Every Odoo reference of every lounge (model §3.1 "The lounge's Odoo references"), shown in the editor.
         var links = await Query(c, null, @"
@@ -102,7 +102,7 @@ public sealed partial class SimulatorFleetService
             FROM ngcp_integration_outbox o
             WHERE o.entity_type = 'lounge' AND o.state = 'pending'
               AND NOT EXISTS (SELECT 1 FROM ngcp_external_link x WHERE x.entity_type = 'lounge' AND x.entity_id = o.entity_id
-                              AND x.role = 'product_location' AND 'res.partner:' || x.external_id = o.target)
+                              AND x.role = 'product_location' AND N'res.partner:' + x.external_id = o.target)
             ORDER BY o.created_at");
 
         var result = new JsonArray();
@@ -156,21 +156,21 @@ public sealed partial class SimulatorFleetService
     // Sets (or removes, partnerId null) the lounge's Odoo reference in NGCP (external_link product_location) and
     // queues the matching cross-reference in Odoo: the new contact gets the lounge uuid, the previous one is cleared.
     // Returns the outbox ids to deliver after the commit.
-    private static async Task<List<string>> SetPartnerLinkAsync(SqliteConnection c, SqliteTransaction tx, string loungeId, int? partnerId, string? partnerName, string? db)
+    private static async Task<List<string>> SetPartnerLinkAsync(SqlConnection c, SqlTransaction tx, string loungeId, int? partnerId, string? partnerName, string? db)
     {
         var queued = new List<string>();
-        var previous = await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = $l AND system = 'odoo' AND role = 'product_location'", ("$l", loungeId)) as string;
+        var previous = await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = @l AND system = 'odoo' AND role = 'product_location'", ("@l", loungeId)) as string;
         if (previous == partnerId?.ToString()) return queued;
-        await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = $l AND system = 'odoo' AND role = 'product_location'", ("$l", loungeId));
+        await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = @l AND system = 'odoo' AND role = 'product_location'", ("@l", loungeId));
         if (previous is not null) queued.Add(await EnqueueLoungeRefAsync(c, tx, loungeId, previous, set: false, "lounge unlinked from this Odoo contact"));
         if (partnerId is null) return queued;
         var other = await Scalar(c, tx, @"SELECT l.name FROM ngcp_external_link x JOIN ngcp_lounge l ON l.id = x.entity_id
-                                          WHERE x.system = 'odoo' AND x.role = 'product_location' AND x.external_id = $p AND IFNULL(x.external_scope,'') = IFNULL($db,'')",
-            ("$p", partnerId.Value.ToString()), ("$db", db)) as string;
+                                          WHERE x.system = 'odoo' AND x.role = 'product_location' AND x.external_id = @p AND ISNULL(x.external_scope,'') = ISNULL(@db,'')",
+            ("@p", partnerId.Value.ToString()), ("@db", db)) as string;
         if (other is not null) throw new InputException($"Odoo contact {partnerId} is already linked to lounge \"{other}\".");
         await Exec(c, tx, @"INSERT INTO ngcp_external_link (id, entity_type, entity_id, system, role, external_model, external_id, external_scope, external_label, created_at)
-                            VALUES ($id, 'lounge', $l, 'odoo', 'product_location', 'res.partner', $p, $db, $label, $now)",
-            ("$id", NewId()), ("$l", loungeId), ("$p", partnerId.Value.ToString()), ("$db", db), ("$label", partnerName), ("$now", Now()));
+                            VALUES (@id, 'lounge', @l, 'odoo', 'product_location', 'res.partner', @p, @db, @label, @now)",
+            ("@id", NewId()), ("@l", loungeId), ("@p", partnerId.Value.ToString()), ("@db", db), ("@label", partnerName), ("@now", Now()));
         queued.Add(await EnqueueLoungeRefAsync(c, tx, loungeId, partnerId.Value.ToString(), set: true, "lounge linked to this Odoo contact"));
         return queued;
     }
@@ -202,15 +202,15 @@ public sealed partial class SimulatorFleetService
             try
             {
                 await Exec(c, tx, @"INSERT INTO ngcp_lounge (id, name, short_name, time_zone, day_cutover_time, status, created_at, updated_at)
-                                    VALUES ($id, $n, $s, $tz, $cut, $st, $now, $now)",
-                    ("$id", id), ("$n", f.Name), ("$s", f.Short), ("$tz", f.Tz), ("$cut", f.Cutover), ("$st", f.Status), ("$now", now));
+                                    VALUES (@id, @n, @s, @tz, @cut, @st, @now, @now)",
+                    ("@id", id), ("@n", f.Name), ("@s", f.Short), ("@tz", f.Tz), ("@cut", f.Cutover), ("@st", f.Status), ("@now", now));
                 queued.AddRange(await SetPartnerLinkAsync(c, tx, id, partnerId, partnerName, db));
                 // Every lounge has its Simulators group (model §3.6).
-                await Exec(c, tx, "INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id) VALUES ($g, $n, 'simulator', 'lounge', $l)",
-                    ("$g", NewId()), ("$n", GroupName(f.Short)), ("$l", id));
+                await Exec(c, tx, "INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id) VALUES (@g, @n, 'simulator', 'lounge', @l)",
+                    ("@g", NewId()), ("@n", GroupName(f.Short)), ("@l", id));
                 tx.Commit();
             }
-            catch (SqliteException e) { tx.Rollback(); throw new InputException(e.Message.Contains("short_name") ? $"Short name \"{f.Short}\" is already used by another lounge." : Friendly(e)); }
+            catch (SqlException e) { NgcpDb.SafeRollback(tx); throw new InputException(e.Message.Contains("short_name") ? $"Short name \"{f.Short}\" is already used by another lounge." : Friendly(e)); }
         }
         finally { _writeLock.Release(); }
         DeliverLater(queued);
@@ -231,17 +231,17 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            var current = await One(c, null, "SELECT * FROM ngcp_lounge WHERE id = $id", ("$id", id)) ?? throw new InputException("No such lounge.");
+            var current = await One(c, null, "SELECT * FROM ngcp_lounge WHERE id = @id", ("@id", id)) ?? throw new InputException("No such lounge.");
             var f = LoungeFields(b, current);
             using var tx = c.BeginTransaction();
             try
             {
-                await Exec(c, tx, @"UPDATE ngcp_lounge SET name = $n, short_name = $s, time_zone = $tz, day_cutover_time = $cut, status = $st, updated_at = $now WHERE id = $id",
-                    ("$n", f.Name), ("$s", f.Short), ("$tz", f.Tz), ("$cut", f.Cutover), ("$st", f.Status), ("$now", Now()), ("$id", id));
+                await Exec(c, tx, @"UPDATE ngcp_lounge SET name = @n, short_name = @s, time_zone = @tz, day_cutover_time = @cut, status = @st, updated_at = @now WHERE id = @id",
+                    ("@n", f.Name), ("@s", f.Short), ("@tz", f.Tz), ("@cut", f.Cutover), ("@st", f.Status), ("@now", Now()), ("@id", id));
                 var linkChanged = false;
                 if (Has(b, "odoo_partner_id"))
                 {
-                    var before = await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = $l AND role = 'product_location'", ("$l", id)) as string;
+                    var before = await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = @l AND role = 'product_location'", ("@l", id)) as string;
                     var pid = Int(b, "odoo_partner_id", "Odoo contact");
                     linkChanged = before != pid?.ToString();
                     if (linkChanged) queued.AddRange(await SetPartnerLinkAsync(c, tx, id, pid, Text(b, "odoo_partner_name", 200, "Odoo contact name"), db));
@@ -253,30 +253,30 @@ public sealed partial class SimulatorFleetService
                     // The internal reference uses the short name and Odoo's Product Location uses the contact:
                     // recompute and queue the Odoo write for every simulator of the lounge (model §5).
                     var sims = await Query(c, tx, @"SELECT r.id, s.number FROM ngcp_resource r JOIN ngcp_resource_simulator s ON s.resource_id = r.id
-                                                    WHERE r.home_lounge_id = $l", ("$l", id));
+                                                    WHERE r.home_lounge_id = @l", ("@l", id));
                     foreach (var sim in sims)
                     {
-                        await Exec(c, tx, "UPDATE ngcp_resource SET name = $n, updated_at = $now, updated_by = 'UC-S-60 PoC', row_version = row_version + 1 WHERE id = $r",
-                            ("$n", InternalReference(L(sim["number"]), f.Short)), ("$now", Now()), ("$r", S(sim["id"])));
+                        await Exec(c, tx, "UPDATE ngcp_resource SET name = @n, updated_at = @now, updated_by = 'UC-S-60 PoC', row_version = row_version + 1 WHERE id = @r",
+                            ("@n", InternalReference(L(sim["number"]), f.Short)), ("@now", Now()), ("@r", S(sim["id"])));
                         if (await EnqueueAsync(c, tx, S(sim["id"])!, shortChanged ? "lounge short name changed" : "lounge's Odoo contact changed") is string q) queued.Add(q);
                     }
                 }
                 tx.Commit();
             }
-            catch (SqliteException e) { tx.Rollback(); throw new InputException(e.Message.Contains("short_name") ? $"Short name \"{f.Short}\" is already used by another lounge." : Friendly(e)); }
+            catch (SqlException e) { NgcpDb.SafeRollback(tx); throw new InputException(e.Message.Contains("short_name") ? $"Short name \"{f.Short}\" is already used by another lounge." : Friendly(e)); }
         }
         finally { _writeLock.Release(); }
         DeliverLater(queued);
         return new JsonObject { ["id"] = id, ["odoo_writes_queued"] = queued.Count };
     }
 
-    private static async Task RenameGroupsAsync(SqliteConnection c, SqliteTransaction tx, string loungeId, string shortName)
+    private static async Task RenameGroupsAsync(SqlConnection c, SqlTransaction tx, string loungeId, string shortName)
     {
-        await Exec(c, tx, "UPDATE ngcp_resource_group SET name = $n WHERE scope = 'lounge' AND lounge_id = $l", ("$n", GroupName(shortName)), ("$l", loungeId));
+        await Exec(c, tx, "UPDATE ngcp_resource_group SET name = @n WHERE scope = 'lounge' AND lounge_id = @l", ("@n", GroupName(shortName)), ("@l", loungeId));
         foreach (var g in await Query(c, tx, @"SELECT g.id, COALESCE(f.name, rm.name) AS part FROM ngcp_resource_group g
                                                LEFT JOIN ngcp_lounge_floor f ON f.id = g.floor_id LEFT JOIN ngcp_lounge_room rm ON rm.id = g.room_id
-                                               WHERE g.lounge_id = $l AND g.scope IN ('floor','room')", ("$l", loungeId)))
-            await Exec(c, tx, "UPDATE ngcp_resource_group SET name = $n WHERE id = $g", ("$n", GroupName(shortName, S(g["part"]))), ("$g", S(g["id"])));
+                                               WHERE g.lounge_id = @l AND g.scope IN ('floor','room')", ("@l", loungeId)))
+            await Exec(c, tx, "UPDATE ngcp_resource_group SET name = @n WHERE id = @g", ("@n", GroupName(shortName, S(g["part"]))), ("@g", S(g["id"])));
     }
 
     // Deleting a lounge also clears its cross-reference in Odoo: the linked contact's x_platform_reference is queued
@@ -288,16 +288,16 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            if (L(await Scalar(c, null, "SELECT COUNT(*) FROM ngcp_resource WHERE home_lounge_id = $l", ("$l", id))) is > 0)
+            if (L(await Scalar(c, null, "SELECT COUNT_BIG(*) FROM ngcp_resource WHERE home_lounge_id = @l", ("@l", id))) is > 0)
                 throw new InputException("This lounge has simulators. Remove them from the fleet first (or set the lounge to closed).");
             using var tx = c.BeginTransaction();
-            await Exec(c, tx, "DELETE FROM ngcp_resource_group WHERE lounge_id = $l", ("$l", id));
-            await Exec(c, tx, "DELETE FROM ngcp_lounge_room WHERE lounge_id = $l", ("$l", id));
-            await Exec(c, tx, "DELETE FROM ngcp_lounge_floor WHERE lounge_id = $l", ("$l", id));
-            if (await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = $l AND role = 'product_location'", ("$l", id)) is string pid)
+            await Exec(c, tx, "DELETE FROM ngcp_resource_group WHERE lounge_id = @l", ("@l", id));
+            await Exec(c, tx, "DELETE FROM ngcp_lounge_room WHERE lounge_id = @l", ("@l", id));
+            await Exec(c, tx, "DELETE FROM ngcp_lounge_floor WHERE lounge_id = @l", ("@l", id));
+            if (await Scalar(c, tx, "SELECT external_id FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = @l AND role = 'product_location'", ("@l", id)) is string pid)
                 queued.Add(await EnqueueLoungeRefAsync(c, tx, id, pid, set: false, "lounge deleted in NGCP"));
-            await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = $l", ("$l", id));
-            if (await Exec(c, tx, "DELETE FROM ngcp_lounge WHERE id = $l", ("$l", id)) == 0) throw new InputException("No such lounge.");
+            await Exec(c, tx, "DELETE FROM ngcp_external_link WHERE entity_type = 'lounge' AND entity_id = @l", ("@l", id));
+            if (await Exec(c, tx, "DELETE FROM ngcp_lounge WHERE id = @l", ("@l", id)) == 0) throw new InputException("No such lounge.");
             tx.Commit();
         }
         finally { _writeLock.Release(); }
@@ -329,7 +329,7 @@ public sealed partial class SimulatorFleetService
         foreach (var lot in lots.OfType<JsonObject>())
         {
             if (M2oId(lot[LoungeField]) is not int pid) continue;
-            if (!byPartner.TryGetValue(pid, out var e)) e = (M2oName(lot[LoungeField]) ?? $"#{pid}", 0, new SortedSet<string>(), new List<string>());
+            if (!byPartner.TryGetValue(pid, out var e)) e = (M2oName(lot[LoungeField]) ?? $"#{pid}", 0, new SortedSet<string>(StringComparer.Ordinal), new List<string>());
             e.Count++;
             if (M2oName(lot[OwnerField]) is string owner) e.Owners.Add(owner);
             if (Str(lot[InternalRefField]) is string r && e.Refs.Count < 3) e.Refs.Add(r);
@@ -338,11 +338,11 @@ public sealed partial class SimulatorFleetService
 
         await using var c = await OpenAsync();
         var list = new List<JsonObject>();
-        foreach (var (pid, e) in byPartner.OrderByDescending(kv => kv.Value.Count).ThenBy(kv => kv.Value.Name))
+        foreach (var (pid, e) in byPartner.OrderByDescending(kv => kv.Value.Count).ThenBy(kv => kv.Value.Name, StringComparer.Ordinal))
         {
             var linked = await Scalar(c, null, @"SELECT l.name FROM ngcp_external_link x JOIN ngcp_lounge l ON l.id = x.entity_id
-                                                 WHERE x.role = 'product_location' AND x.external_id = $p AND IFNULL(x.external_scope,'') = IFNULL($db,'')",
-                ("$p", pid.ToString()), ("$db", conn.Db)) as string;
+                                                 WHERE x.role = 'product_location' AND x.external_id = @p AND ISNULL(x.external_scope,'') = ISNULL(@db,'')",
+                ("@p", pid.ToString()), ("@db", conn.Db)) as string;
             list.Add(new JsonObject
             {
                 ["partner_id"] = pid,
@@ -392,21 +392,21 @@ public sealed partial class SimulatorFleetService
                 var pid = cand["partner_id"]!.GetValue<int>();
                 var pname = S(cand["name"])!;
                 var linked = await Scalar(c, tx, @"SELECT l.name FROM ngcp_external_link x JOIN ngcp_lounge l ON l.id = x.entity_id
-                                                   WHERE x.role = 'product_location' AND x.external_id = $p AND IFNULL(x.external_scope,'') = IFNULL($db,'')",
-                    ("$p", pid.ToString()), ("$db", conn.Db)) as string;
+                                                   WHERE x.role = 'product_location' AND x.external_id = @p AND ISNULL(x.external_scope,'') = ISNULL(@db,'')",
+                    ("@p", pid.ToString()), ("@db", conn.Db)) as string;
                 if (linked is not null) { skipped.Add($"{pname} — already lounge \"{linked}\""); continue; }
                 var baseShort = ShortNameFromOdoo(pname);
                 var shortName = baseShort;
-                for (var n = 2; L(await Scalar(c, tx, "SELECT COUNT(*) FROM ngcp_lounge WHERE short_name = $s", ("$s", shortName))) is > 0; n++)
+                for (var n = 2; L(await Scalar(c, tx, "SELECT COUNT_BIG(*) FROM ngcp_lounge WHERE short_name = @s", ("@s", shortName))) is > 0; n++)
                     shortName = $"{baseShort} ({n})";
                 var id = NewId();
                 var now = Now();
                 await Exec(c, tx, @"INSERT INTO ngcp_lounge (id, name, short_name, time_zone, day_cutover_time, status, created_at, updated_at)
-                                    VALUES ($id, $n, $s, $tz, '00:00', 'open', $now, $now)",
-                    ("$id", id), ("$n", pname.Split(", ")[0].Trim()), ("$s", shortName), ("$tz", GuessTimeZone(pname)), ("$now", now));
+                                    VALUES (@id, @n, @s, @tz, '00:00', 'open', @now, @now)",
+                    ("@id", id), ("@n", pname.Split(", ")[0].Trim()), ("@s", shortName), ("@tz", GuessTimeZone(pname)), ("@now", now));
                 queued.AddRange(await SetPartnerLinkAsync(c, tx, id, pid, pname, conn.Db));
-                await Exec(c, tx, "INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id) VALUES ($g, $n, 'simulator', 'lounge', $l)",
-                    ("$g", NewId()), ("$n", GroupName(shortName)), ("$l", id));
+                await Exec(c, tx, "INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id) VALUES (@g, @n, 'simulator', 'lounge', @l)",
+                    ("@g", NewId()), ("@n", GroupName(shortName)), ("@l", id));
                 created.Add(new JsonObject { ["name"] = pname, ["short_name"] = shortName, ["odoo_partner_id"] = pid, ["id"] = id });
             }
             tx.Commit();
@@ -431,10 +431,10 @@ public sealed partial class SimulatorFleetService
             var id = NewId();
             try
             {
-                await Exec(c, null, "INSERT INTO ngcp_lounge_floor (id, lounge_id, name, level, active) VALUES ($id, $l, $n, $lv, 1)",
-                    ("$id", id), ("$l", loungeId), ("$n", name), ("$lv", level));
+                await Exec(c, null, "INSERT INTO ngcp_lounge_floor (id, lounge_id, name, level, active) VALUES (@id, @l, @n, @lv, 1)",
+                    ("@id", id), ("@l", loungeId), ("@n", name), ("@lv", level));
             }
-            catch (SqliteException e) { throw new InputException(e.Message.Contains("UNIQUE") ? $"This lounge already has a floor \"{name}\"." : e.Message.Contains("FOREIGN KEY") ? "No such lounge." : Friendly(e)); }
+            catch (SqlException e) { throw new InputException(NgcpDb.IsUniqueViolation(e) ? $"This lounge already has a floor \"{name}\"." : NgcpDb.IsForeignKeyViolation(e) ? "No such lounge." : Friendly(e)); }
             return new JsonObject { ["id"] = id };
         }
         finally { _writeLock.Release(); }
@@ -451,10 +451,10 @@ public sealed partial class SimulatorFleetService
             var id = NewId();
             try
             {
-                await Exec(c, null, "INSERT INTO ngcp_lounge_room (id, lounge_id, floor_id, name, active) VALUES ($id, $l, $f, $n, 1)",
-                    ("$id", id), ("$l", loungeId), ("$f", floorId), ("$n", name));
+                await Exec(c, null, "INSERT INTO ngcp_lounge_room (id, lounge_id, floor_id, name, active) VALUES (@id, @l, @f, @n, 1)",
+                    ("@id", id), ("@l", loungeId), ("@f", floorId), ("@n", name));
             }
-            catch (SqliteException e) { throw new InputException(e.Message.Contains("UNIQUE") ? $"This lounge already has a room \"{name}\"." : e.Message.Contains("FOREIGN KEY") ? "No such lounge or floor." : Friendly(e)); }
+            catch (SqlException e) { throw new InputException(NgcpDb.IsUniqueViolation(e) ? $"This lounge already has a room \"{name}\"." : NgcpDb.IsForeignKeyViolation(e) ? "No such lounge or floor." : Friendly(e)); }
             return new JsonObject { ["id"] = id };
         }
         finally { _writeLock.Release(); }
@@ -469,9 +469,9 @@ public sealed partial class SimulatorFleetService
         try
         {
             await using var c = await OpenAsync();
-            var cur = await One(c, null, $"SELECT * FROM {table} WHERE id = $id", ("$id", id)) ?? throw new InputException($"No such {kind}.");
+            var cur = await One(c, null, $"SELECT * FROM {table} WHERE id = @id", ("@id", id)) ?? throw new InputException($"No such {kind}.");
             var loungeId = S(cur["lounge_id"])!;
-            var shortName = await Scalar(c, null, "SELECT short_name FROM ngcp_lounge WHERE id = $l", ("$l", loungeId)) as string ?? "";
+            var shortName = await Scalar(c, null, "SELECT short_name FROM ngcp_lounge WHERE id = @l", ("@l", loungeId)) as string ?? "";
             var name = Text(b, "name", 80, "Name") ?? S(cur["name"])!;
             var active = Bool(b, "active") ?? (L(cur["active"]) == 1);
             using var tx = c.BeginTransaction();
@@ -480,30 +480,30 @@ public sealed partial class SimulatorFleetService
                 if (kind == "floor")
                 {
                     var level = Has(b, "level") ? Int(b, "level", "Level") : (int?)L(cur["level"]);
-                    await Exec(c, tx, "UPDATE ngcp_lounge_floor SET name = $n, level = $lv, active = $a WHERE id = $id",
-                        ("$n", name), ("$lv", level), ("$a", active ? 1 : 0), ("$id", id));
+                    await Exec(c, tx, "UPDATE ngcp_lounge_floor SET name = @n, level = @lv, active = @a WHERE id = @id",
+                        ("@n", name), ("@lv", level), ("@a", active ? 1 : 0), ("@id", id));
                 }
                 else
                 {
                     var floorId = Text(b, "floor_id", 40, "Floor") ?? S(cur["floor_id"])!;
-                    await Exec(c, tx, "UPDATE ngcp_lounge_room SET name = $n, floor_id = $f, active = $a WHERE id = $id",
-                        ("$n", name), ("$f", floorId), ("$a", active ? 1 : 0), ("$id", id));
+                    await Exec(c, tx, "UPDATE ngcp_lounge_room SET name = @n, floor_id = @f, active = @a WHERE id = @id",
+                        ("@n", name), ("@f", floorId), ("@a", active ? 1 : 0), ("@id", id));
                 }
                 var col = kind == "floor" ? "floor_id" : "room_id";
-                await Exec(c, tx, $"UPDATE ngcp_resource_group SET name = $n WHERE scope = $k AND {col} = $id", ("$n", GroupName(shortName, name)), ("$k", kind), ("$id", id));
+                await Exec(c, tx, $"UPDATE ngcp_resource_group SET name = @n WHERE scope = @k AND {col} = @id", ("@n", GroupName(shortName, name)), ("@k", kind), ("@id", id));
                 if (Bool(b, "counted") is bool counted)
                 {
-                    var exists = await Scalar(c, tx, $"SELECT id FROM ngcp_resource_group WHERE scope = $k AND {col} = $id", ("$k", kind), ("$id", id));
+                    var exists = await Scalar(c, tx, $"SELECT id FROM ngcp_resource_group WHERE scope = @k AND {col} = @id", ("@k", kind), ("@id", id));
                     if (counted && exists is null)
-                        await Exec(c, tx, $"INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id, {col}) VALUES ($g, $n, 'simulator', $k, $l, $id)",
-                            ("$g", NewId()), ("$n", GroupName(shortName, name)), ("$k", kind), ("$l", loungeId), ("$id", id));
+                        await Exec(c, tx, $"INSERT INTO ngcp_resource_group (id, name, type_code, scope, lounge_id, {col}) VALUES (@g, @n, 'simulator', @k, @l, @id)",
+                            ("@g", NewId()), ("@n", GroupName(shortName, name)), ("@k", kind), ("@l", loungeId), ("@id", id));
                     if (!counted && exists is not null)
-                        await Exec(c, tx, "DELETE FROM ngcp_resource_group WHERE id = $g", ("$g", exists));
+                        await Exec(c, tx, "DELETE FROM ngcp_resource_group WHERE id = @g", ("@g", exists));
                 }
                 await ResyncLoungeAsync(c, tx, loungeId);   // a room may have moved floor, a group may have appeared
                 tx.Commit();
             }
-            catch (SqliteException e) { tx.Rollback(); throw new InputException(e.Message.Contains("UNIQUE") ? $"This lounge already has a {kind} \"{name}\"." : Friendly(e)); }
+            catch (SqlException e) { NgcpDb.SafeRollback(tx); throw new InputException(NgcpDb.IsUniqueViolation(e) ? $"This lounge already has a {kind} \"{name}\"." : Friendly(e)); }
         }
         finally { _writeLock.Release(); }
     }
@@ -516,15 +516,15 @@ public sealed partial class SimulatorFleetService
             await using var c = await OpenAsync();
             if (kind == "floor")
             {
-                if (L(await Scalar(c, null, "SELECT COUNT(*) FROM ngcp_lounge_room WHERE floor_id = $id", ("$id", id))) is > 0)
+                if (L(await Scalar(c, null, "SELECT COUNT_BIG(*) FROM ngcp_lounge_room WHERE floor_id = @id", ("@id", id))) is > 0)
                     throw new InputException("This floor still has rooms. Move or delete them first.");
             }
-            else if (L(await Scalar(c, null, "SELECT COUNT(*) FROM ngcp_resource_simulator WHERE room_id = $id", ("$id", id))) is > 0)
+            else if (L(await Scalar(c, null, "SELECT COUNT_BIG(*) FROM ngcp_resource_simulator WHERE room_id = @id", ("@id", id))) is > 0)
                 throw new InputException("Simulators stand in this room. Set it inactive instead (they keep it), or remove them from the fleet first.");
             using var tx = c.BeginTransaction();
             var col = kind == "floor" ? "floor_id" : "room_id";
-            await Exec(c, tx, $"DELETE FROM ngcp_resource_group WHERE {col} = $id", ("$id", id));
-            if (await Exec(c, tx, $"DELETE FROM {(kind == "floor" ? "ngcp_lounge_floor" : "ngcp_lounge_room")} WHERE id = $id", ("$id", id)) == 0)
+            await Exec(c, tx, $"DELETE FROM ngcp_resource_group WHERE {col} = @id", ("@id", id));
+            if (await Exec(c, tx, $"DELETE FROM {(kind == "floor" ? "ngcp_lounge_floor" : "ngcp_lounge_room")} WHERE id = @id", ("@id", id)) == 0)
                 throw new InputException($"No such {kind}.");
             tx.Commit();
         }
